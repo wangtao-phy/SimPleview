@@ -455,13 +455,13 @@ struct EmptyGroupSection: View {
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url {
-            let window = NSApp.openSwiftUIWindow(for: url, independent: true)
-            if emptyGroup.name != LS("Untitled Group") && emptyGroup.name != "未命名分组" {
-                let key = "CustomGroupName_\(window.windowNumber)"
-                UserDefaults.standard.set(emptyGroup.name, forKey: key)
+            AppDelegate.requestOpenDocument(url, independent: true) { window in
+                if emptyGroup.name != LS("Untitled Group") && emptyGroup.name != "未命名分组" {
+                    let key = "CustomGroupName_\(window.windowNumber)"
+                    UserDefaults.standard.set(emptyGroup.name, forKey: key)
+                }
+                onRemove()
             }
-            
-            onRemove()
         }
     }
 }

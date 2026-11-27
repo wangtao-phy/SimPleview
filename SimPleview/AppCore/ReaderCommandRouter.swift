@@ -179,7 +179,7 @@ final class ReaderCommandRouter: NSObject, NSMenuItemValidation, NSMenuDelegate 
     }
     @objc func openRecent(_ item: NSMenuItem) {
         guard let url = item.representedObject as? URL else { return }
-        NSApp.openSwiftUIWindow(for: url)
+        AppDelegate.requestOpenDocument(url)
     }
     @objc func selectLanguage(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, AppLanguage(rawValue: raw) != nil else { return }

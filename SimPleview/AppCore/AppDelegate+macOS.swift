@@ -64,6 +64,8 @@ struct WindowAccessor: NSViewRepresentable {
 
 class AppDelegate: NSObject, NSApplicationDelegate {
     private static var openPanel: NSOpenPanel?
+    private static var pendingDocumentOpens: [() -> Void] = []
+    private static var isProcessingDocumentOpens = false
     static var isOpeningDocument: Bool { openPanel != nil }
     private var isTerminating = false
     private var hasCompletedStartup = false
@@ -94,6 +96,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             defer {
                 registry.isRestoringSession = false
                 registry.checkpointSession()
+                Self.processPendingDocumentOpens()
                 self.finishStartup()
             }
             // [新特性：恢复上次强退或正常退出前打开的窗口组]
@@ -164,7 +167,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.hasCompletedStartup = true
             UpdateManager.shared.startMonitoring()
             // 诊断结束后重新判断；期间 Finder 可能已请求打开文件。
-            if shouldOfferFilePicker && !WindowRegistry.shared.controllers.contains(where: { $0 is AppWindowController && $0.window != nil }) {
+            if shouldOfferFilePicker, !Self.isProcessingDocumentOpens,
+               !WindowRegistry.shared.controllers.contains(where: { $0 is AppWindowController && $0.window != nil }) {
                 Self.openDocumentDialog()
             }
         }
@@ -211,8 +215,64 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         openPanel = panel
         panel.begin { response in
             openPanel = nil
-            if response == .OK, let url = panel.url { NSApp.openSwiftUIWindow(for: url) }
+            if response == .OK, let url = panel.url { requestOpenDocument(url) }
             CrashRecovery.shared.interfaceDidChange()
+        }
+    }
+
+    static func requestOpenDocument(_ url: URL, independent: Bool = false, onOpened: ((NSWindow) -> Void)? = nil) {
+        pendingDocumentOpens.append {
+            var tabAnchor: NSWindow?
+            if let existing = WindowRegistry.shared.openReaderWindow(for: url), !ImageDocumentManager.isImageFile(url: url) {
+                let active = NSApp.keyWindow ?? NSApp.mainWindow
+                let language = UserDefaults.standard.string(forKey: "appLanguage").flatMap(AppLanguage.init(rawValue:)) ?? .zh
+                let alert = NSAlert()
+                alert.messageText = L.format("PDF Is Already Open", language, url.lastPathComponent)
+                alert.informativeText = L.s("Open PDF Again?", language)
+                alert.addButton(withTitle: L.s("Go to Open Tab", language)).keyEquivalent = "\u{1B}"
+                alert.addButton(withTitle: L.s("Open Again", language))
+                NSApp.activate()
+                guard alert.runModal() == .alertSecondButtonReturn else {
+                    showDocumentTab(existing)
+                    return
+                }
+                if !independent {
+                    tabAnchor = active?.windowController is AppWindowController ? active : existing
+                }
+            }
+            let window = NSApp.openSwiftUIWindow(for: url, independent: independent || tabAnchor != nil)
+            // 显式加入原分组，避免系统的自动标签页偏好把重复打开变成独立窗口。
+            if let tabAnchor {
+                (tabAnchor.tabGroup?.selectedWindow ?? tabAnchor).addTabbedWindow(window, ordered: .above)
+                showDocumentTab(window)
+            }
+            onOpened?(window)
+        }
+        processPendingDocumentOpens()
+    }
+
+    private static func showDocumentTab(_ window: NSWindow) {
+        let selected = window.tabGroup?.selectedWindow ?? window
+        if selected.isMiniaturized { selected.deminiaturize(nil) }
+        window.tabGroup?.selectedWindow = window
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private static func processPendingDocumentOpens() {
+        // Finder 可在启动恢复或系统面板的嵌套事件循环中送来文件。等恢复完成、
+        // 主循环回到默认模式，再按顺序确认，避免叠加弹窗或漏掉后续文件。
+        guard !WindowRegistry.shared.isRestoringSession, !isProcessingDocumentOpens,
+              !pendingDocumentOpens.isEmpty else { return }
+        isProcessingDocumentOpens = true
+        RunLoop.main.perform(inModes: [.default]) {
+            MainActor.assumeIsolated {
+                defer { isProcessingDocumentOpens = false }
+                while !pendingDocumentOpens.isEmpty {
+                    let requests = pendingDocumentOpens
+                    pendingDocumentOpens.removeAll()
+                    for request in requests { request() }
+                }
+            }
         }
     }
     
@@ -263,7 +323,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Finder 的打开事件可晚于启动回调到达，不能留下一个多余的启动选择器。
         if !urls.isEmpty { Self.openPanel?.cancel(nil) }
         for url in urls {
-            NSApp.openSwiftUIWindow(for: url)
+            Self.requestOpenDocument(url)
         }
     }
     
@@ -378,6 +438,21 @@ class WindowRegistry: NSObject, NSWindowDelegate, ObservableObject {
     /// 关闭判断、管理面板与退出保存共用原生分组成员，不额外缓存窗口引用。
     func tabs(in window: NSWindow) -> [NSWindow] {
         window.tabGroup?.windows ?? [window]
+    }
+
+    /// 读取当前路径，回退到创建窗口时的 URL，覆盖文档仍在载入的标签页。
+    func openReaderWindow(for url: URL) -> NSWindow? {
+        let path = DocumentIdentity.canonicalPath(for: url)
+        let matches = controllers.compactMap { controller -> NSWindow? in
+            guard let reader = controller as? AppWindowController, let window = reader.window,
+                  window.delegate === self, let readerURL = reader.appState?.fileURL ?? reader.documentURL,
+                  DocumentIdentity.canonicalPath(for: readerURL) == path else { return nil }
+            return window
+        }
+        let keyWindow = NSApp.keyWindow
+        return matches.first { $0 === keyWindow }
+            ?? matches.first { keyWindow?.tabGroup != nil && $0.tabGroup === keyWindow?.tabGroup }
+            ?? matches.first
     }
     
     // [新特性：拦截窗口/标签页关闭，未保存提示]

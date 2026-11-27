@@ -220,7 +220,7 @@ struct NewDocumentWindow: View {
             )
             
             // 自动打开生成的文件
-            NSApp.openSwiftUIWindow(for: targetURL)
+            AppDelegate.requestOpenDocument(targetURL)
             
             // 使用回调安全关闭弹窗，避免操作丢失的引用
             onClose()
