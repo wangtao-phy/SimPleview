@@ -9,6 +9,7 @@ final class FeaturePreferences: ObservableObject {
     private let defaults: UserDefaults
 
     @Published var windowManagement: Bool { didSet { defaults.set(windowManagement, forKey: "enableWindowManagement") } }
+    @Published var confirmClosingLastTab: Bool { didSet { defaults.set(confirmClosingLastTab, forKey: "confirmClosingLastTab") } }
     @Published var pomodoro: Bool { didSet { defaults.set(pomodoro, forKey: "enablePomodoro") } }
     @Published var eyeCare: Bool { didSet { defaults.set(eyeCare, forKey: "enableEyeCare") } }
     @Published var ai: Bool { didSet { defaults.set(ai, forKey: "enableAI") } }
@@ -16,6 +17,7 @@ final class FeaturePreferences: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         windowManagement = defaults.object(forKey: "enableWindowManagement") as? Bool ?? true
+        confirmClosingLastTab = defaults.object(forKey: "confirmClosingLastTab") as? Bool ?? true
         pomodoro = defaults.object(forKey: "enablePomodoro") as? Bool ?? true
         eyeCare = defaults.object(forKey: "enableEyeCare") as? Bool ?? true
         ai = defaults.object(forKey: "enableAI") as? Bool ?? true

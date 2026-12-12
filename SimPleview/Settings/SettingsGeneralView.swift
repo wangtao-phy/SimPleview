@@ -115,6 +115,9 @@ struct GeneralSettingsView: View {
             Section(LS("Optional Features")) {
                 Toggle(LS("AI Assistant"), isOn: $features.ai)
                 Toggle(LS("Window Management"), isOn: $features.windowManagement)
+                Toggle(LS("Confirm When Closing the Last Tab"), isOn: $features.confirmClosingLastTab)
+                    .padding(.leading, 16)
+                    .disabled(!features.windowManagement)
                 Toggle(LS("Pomodoro"), isOn: $features.pomodoro)
                 Text(LS("Pomodoro Module Help")).font(.caption).foregroundStyle(.secondary)
                 Toggle(LS("Background Color"), isOn: $features.eyeCare)

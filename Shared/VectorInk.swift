@@ -209,11 +209,14 @@ nonisolated enum VectorInk {
 
     /// 标准 InkList 是当前外观的依据，原生附件只用于恢复仍匹配的笔画。
     /// 单笔删除、改色或重排不能让整组退回 PDFKit 的位图标注层，更不能复活旧笔迹。
-    static func takeEditableDrawing(from page: PDFPage) throws -> PKDrawing {
-        let annotations = page.annotations, bounds = page.bounds(for: .cropBox)
+    static func takeEditableDrawing(from page: PDFPage) throws -> PKDrawing? {
+        let annotations = page.annotations
+        let ink = annotations.filter { $0.type == "Ink" && $0.shouldDisplay }
+        guard !ink.isEmpty else { return nil }
+        let bounds = page.bounds(for: .cropBox)
         let originals = nativeOriginals(in: annotations, bounds: bounds)
         var strokes: [PKStroke] = []
-        for annotation in annotations where annotation.type == "Ink" && annotation.shouldDisplay {
+        for annotation in ink {
             try Task.checkCancellation()
             let recovered = editableDrawing(for: annotation, originals: originals, bounds: bounds)?.strokes
             guard let recovered, !recovered.isEmpty else { continue }
@@ -228,7 +231,7 @@ nonisolated enum VectorInk {
             }
             page.removeAnnotation(annotation)
         }
-        return PKDrawing(strokes: strokes)
+        return strokes.isEmpty ? nil : PKDrawing(strokes: strokes)
     }
     static func matches(_ a:PDFAnnotation,_ b:PDFAnnotation) -> Bool {
         guard abs((a.border?.lineWidth ?? 0)-(b.border?.lineWidth ?? 0)) < 0.01,

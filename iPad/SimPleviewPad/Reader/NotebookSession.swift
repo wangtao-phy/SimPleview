@@ -50,6 +50,7 @@ final class NotebookSession: ObservableObject {
     }
     private var undoEdits: [Edit] = []
     private var redoEdits: [Edit] = []
+    // 只保留有笔迹的页面。普通 PDF 不为每页创建空绘图，擦空后也释放对应条目。
     private var drawings: [ObjectIdentifier: PKDrawing] = [:]
     private var version: PadFileVersion?
     private var background: Data?
@@ -141,7 +142,7 @@ final class NotebookSession: ObservableObject {
     private func applyDrawing(_ drawing: PKDrawing, on page: PDFPage) {
         guard page.document === document else { return }
         // 先更新模型再刷新原生画布，delegate 的回调即使晚到也不会重复登记。
-        drawings[ObjectIdentifier(page)] = drawing
+        drawings[ObjectIdentifier(page)] = drawing.strokes.isEmpty ? nil : drawing
         drawingDidChange?(page, drawing)
         changed()
     }
@@ -184,8 +185,11 @@ final class NotebookSession: ObservableObject {
         if background == nil { background = document.dataRepresentation() }
         guard let background else { throw PadError.message("无法读取 PDF 页面数据。") }
         var byPage: [Int: PKDrawing] = [:]
-        for index in 0..<document.pageCount {
-            if let page = document.page(at: index) { byPage[index] = drawing(for: page) }
+        if !drawings.isEmpty {
+            byPage.reserveCapacity(drawings.count)
+            for index in 0..<document.pageCount {
+                if let page = document.page(at: index) { byPage[index] = drawings[ObjectIdentifier(page)] }
+            }
         }
         return PadSaveSnapshot(background: background, drawings: byPage)
     }
@@ -295,7 +299,7 @@ final class NotebookSession: ObservableObject {
         guard let document else { return }
         if present {
             // 恢复页面前先恢复笔迹，PDFKit 创建覆盖视图时便能读到完整内容。
-            drawings[ObjectIdentifier(page)] = drawing
+            drawings[ObjectIdentifier(page)] = drawing.strokes.isEmpty ? nil : drawing
             document.insert(page, at: min(index, document.pageCount))
         } else if page.document === document {
             document.removePage(at: document.index(for: page))

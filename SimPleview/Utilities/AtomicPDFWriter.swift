@@ -6,8 +6,7 @@ import PDFKit
 /// PDFKit 可能重建字体/外观，因此复杂文档仍需做保存前后的渲染回归。
 @MainActor
 enum AtomicPDFWriter {
-    /// 自动保存必须确认磁盘仍是本窗口读取/上次保存的版本，避免静默覆盖
-    /// iCloud 或另一窗口刚同步来的文件。比较在文件协调区内、替换之前完成。
+    /// 原地保存核对本窗口读取或上次保存的版本。比较在协调区内完成。
     nonisolated struct FileVersion: Equatable, Sendable {
         let modified: Date
         let size: UInt64
@@ -23,8 +22,18 @@ enum AtomicPDFWriter {
         }
     }
 
+    nonisolated enum DestinationVersion: Equatable, Sendable {
+        case file(FileVersion)
+        case missing
+    }
+
+    nonisolated struct VersionConflict: LocalizedError {
+        let current: DestinationVersion
+        var errorDescription: String? { "磁盘上的文件已更改，本窗口中的修改仍保留。" }
+    }
+
     @discardableResult
-    static func write(_ document: PDFDocument, to destination: URL, expectedVersion: FileVersion? = nil) throws -> FileVersion {
+    static func write(_ document: PDFDocument, to destination: URL, expectedVersion: DestinationVersion? = nil) throws -> FileVersion {
         let temporary = destination.deletingLastPathComponent()
             .appendingPathComponent(".SimPleview-\(UUID().uuidString).pdf")
         let visibleCopy = destination.deletingLastPathComponent()
@@ -59,11 +68,12 @@ enum AtomicPDFWriter {
         NSFileCoordinator().coordinate(writingItemAt: destination, options: .forReplacing,
                                         error: &coordinationError) { target in
             do {
-                if let expectedVersion, try FileVersion(url: target) != expectedVersion {
-                    throw NSError(domain: "SimPleview.Save", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                        "磁盘文件已在外部更新，已暂停自动保存以保留两边修改。请先另存副本或确认需要保留的版本。"])
+                let exists = FileManager.default.fileExists(atPath: target.path)
+                if let expectedVersion {
+                    let current: DestinationVersion = exists ? .file(try FileVersion(url: target)) : .missing
+                    guard current == expectedVersion else { throw VersionConflict(current: current) }
                 }
-                if FileManager.default.fileExists(atPath: target.path) {
+                if exists {
                     _ = try FileManager.default.replaceItemAt(target, withItemAt: candidate)
                 } else {
                     try FileManager.default.moveItem(at: candidate, to: target)
@@ -72,7 +82,8 @@ enum AtomicPDFWriter {
                 writtenVersion = try FileVersion(url: target)
             } catch { writeError = error }
         }
-        if let error = coordinationError ?? writeError as NSError? { throw error }
+        if let coordinationError { throw coordinationError }
+        if let writeError { throw writeError }
         guard let writtenVersion else { throw CocoaError(.fileWriteUnknown) }
         return writtenVersion
     }
@@ -101,14 +112,20 @@ enum AtomicPDFWriter {
             }
             guard widgetValues[0] == widgetValues[1] else { throw validationError("表单字段名称或填写内容未完整保留") }
             try validateTextBoxes(before, in: after)
-            for annotation in before where annotation.type == "Ink" && StandardInk.isAppInk(annotation) {
+            let originalInk = before.filter { $0.type == "Ink" && StandardInk.isAppInk($0) }
+            guard !originalInk.isEmpty else { continue }
+            // 新笔迹按逐笔 ID 查找；没有 ID 的旧笔迹只在同一批次内比较几何。
+            let writtenInk = after.filter { $0.type == "Ink" }
+            let inkByID = Dictionary(grouping: writtenInk) { $0.value(forAnnotationKey: VectorInk.idKey) as? String }
+            let inkByBatch = Dictionary(grouping: writtenInk, by: \.userName)
+            for annotation in originalInk {
                 let strokeID = annotation.value(forAnnotationKey: VectorInk.idKey) as? String
-                guard let restored = after.first(where: {
-                    guard $0.userName == annotation.userName && $0.type == annotation.type else { return false }
-                    if let strokeID { return $0.value(forAnnotationKey: VectorInk.idKey) as? String == strokeID }
-                    return annotation.paths?.isEmpty != false || VectorInk.matches(annotation, $0)
+                let candidates = strokeID == nil ? inkByBatch[annotation.userName] : inkByID[strokeID]
+                let hasPaths = annotation.paths?.isEmpty == false
+                guard let restored = candidates?.first(where: {
+                    $0.userName == annotation.userName && (strokeID != nil || !hasPaths || VectorInk.matches(annotation, $0))
                 }) else { throw validationError("缺少原始标注标识或笔迹几何发生变化") }
-                if annotation.paths?.isEmpty == false, !VectorInk.matches(annotation, restored) {
+                if hasPaths, !VectorInk.matches(annotation, restored) {
                     throw validationError("标准矢量笔迹未完整保留")
                 }
                 for chunk in 0..<1024 {
@@ -130,8 +147,9 @@ enum AtomicPDFWriter {
                    restored.value(forAnnotationKey: indexKey) as? NSNumber != index {
                     throw validationError("跨端笔迹编辑索引未完整保留")
                 }
-                if annotation.type == "Ink", annotation.paths?.isEmpty == false,
-                   restored.paths?.count != annotation.paths?.count { throw validationError("标准手绘笔划数量发生变化") }
+                if hasPaths, restored.paths?.count != annotation.paths?.count {
+                    throw validationError("标准手绘笔划数量发生变化")
+                }
             }
         }
     }

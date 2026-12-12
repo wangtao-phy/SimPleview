@@ -241,10 +241,12 @@ struct ReadingRecordView: View {
     private func calculateSegments(record: DocumentRecord, segments: Int, pagesPerSegment: Double) -> [TimeInterval] {
         var data = [TimeInterval](repeating: 0, count: segments)
         for (pageIndex, duration) in record.pageDurations {
-            let segmentIndex = Int(Double(pageIndex) / pagesPerSegment)
-            if segmentIndex >= 0 && segmentIndex < segments {
-                data[segmentIndex] += duration
-            }
+            let position = Double(pageIndex) / pagesPerSegment
+            // 同步或旧版记录里的页码可能越界，转换前按实际段数过滤。
+            guard position >= 0, position < Double(segments), duration.isFinite, duration > 0 else { continue }
+            let segmentIndex = Int(position)
+            let sum = data[segmentIndex] + duration
+            if sum.isFinite { data[segmentIndex] = sum }
         }
         return data
     }
@@ -289,12 +291,13 @@ struct ReadingRecordView: View {
     
     // 把例如 4500 秒，转化成 "1h 15m" 人能看懂的漂亮字符串
     private func formatTime(_ time: TimeInterval) -> String {
-        let hours = Int(time) / 3600
-        let minutes = Int(time) / 60 % 60
-        let seconds = Int(time) % 60
+        guard time >= 0, let totalSeconds = Int(exactly: time.rounded(.towardZero)) else { return "—" }
+        let hours = totalSeconds / 3600
+        let minutes = totalSeconds / 60 % 60
+        let seconds = totalSeconds % 60
         
         if hours > 0 {
-            return String(format: "%dh %02dm", hours, minutes)
+            return "\(hours)h " + String(format: "%02dm", minutes)
         } else if minutes > 0 {
             return String(format: "%dm %02ds", minutes, seconds)
         } else {

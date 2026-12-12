@@ -99,7 +99,20 @@ final class DocumentManager: ObservableObject {
                 guard try ImageDocumentManager.promptSaveAs(pdfDocument: document, originalURL: url) != nil else { return false }
                 savedFileVersion = try? AtomicPDFWriter.FileVersion(url: url)
             } else {
-                savedFileVersion = try AtomicPDFWriter.write(document, to: url, expectedVersion: automatically ? savedFileVersion : nil)
+                do {
+                    savedFileVersion = try AtomicPDFWriter.write(document, to: url, expectedVersion: savedFileVersion.map { .file($0) })
+                } catch let conflict as AtomicPDFWriter.VersionConflict where !automatically {
+                    saveIssue = conflict.localizedDescription
+                    let language = UserDefaults.standard.string(forKey: "appLanguage").flatMap(AppLanguage.init(rawValue:)) ?? .zh
+                    let alert = NSAlert()
+                    alert.messageText = L.s("PDF Changed on Disk", language)
+                    alert.informativeText = L.s("Save Over External Changes Help", language)
+                    alert.addButton(withTitle: L.s("Cancel", language)).keyEquivalent = "\u{1B}"
+                    alert.addButton(withTitle: L.s("Replace", language)).hasDestructiveAction = true
+                    guard alert.runModal() == .alertSecondButtonReturn else { return false }
+                    // 确认期间文件仍可能变化；只允许替换提示时看到的磁盘版本。
+                    savedFileVersion = try AtomicPDFWriter.write(document, to: url, expectedVersion: conflict.current)
+                }
             }
             // 只有成功写入的确切版本才可确认；失败时保留待处理的外部文件事件。
             if let savedFileVersion { monitor?.acknowledge(savedFileVersion) }
@@ -134,14 +147,6 @@ final class DocumentManager: ObservableObject {
         return accessing
     }
 
-    /// 仅在该 URL 仍是当前持有的授权时释放它，避免过期加载任务误释放新文档的权限。
-    func releaseDocumentAccessIfCurrent(url: URL, wasAccessing: Bool = true) {
-        guard macOSAccessingURL == url else { return }
-        guard wasAccessing else { return }
-        url.stopAccessingSecurityScopedResource()
-        macOSAccessingURL = nil
-    }
-    
     // 程序退出时的终极清理
     func closeAll() {
         isClosed = true

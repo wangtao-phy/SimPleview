@@ -1,7 +1,5 @@
 import SwiftUI
 import PDFKit
-import UniformTypeIdentifiers
-import QuickLook
 
 import AppKit
 
@@ -28,9 +26,6 @@ struct ContentView: View {
     // [核心概念：@FocusState]
     // SwiftUI 的革命性焦点管理功能，绑定这个布尔值，当它变成 true 时，对应的 TextField 会瞬间获取光标并（在 iOS 上）弹起键盘。
     @FocusState private var isThumbnailFocused: Bool
-    
-    // 原生文件选择器是否弹出的标志
-    @State private var isImporting = false
     
     // 存放快速翻页输入框里的字符串
     @State private var inputPageText: String = ""
@@ -259,17 +254,6 @@ struct ContentView: View {
 
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-
-        // [核心概念：原生文件选择器]
-        // fileImporter 是一种通过系统统一调度来拉起文件管理器的方法（比 UIKit 的那些 delegate 代码简练太多了）。
-        .fileImporter(isPresented: $isImporting, allowedContentTypes: [.pdf]) { result in
-            switch result {
-            case .success(let url): state.loadPDF(url: url)
-            case .failure(_): break
-            }
-        }
-
     }
 
     // 翻页控件输入框独立拆分成一个组件视图，保持主代码的整洁
@@ -278,9 +262,9 @@ struct ContentView: View {
             TextField("", text: $inputPageText)
                 // 当用户在这个框里敲回车时触发
                 .onSubmit {
-                    if let val = Int(inputPageText) {
-                        // 数组索引是从0开始的，所以减一。并将其计入历史，以供可以返回
-                        state.goToPage(val - 1, recordHistory: true)
+                    if let page = Int(inputPageText.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                        // 先限制下界，再从页码转为索引，避免 Int.min 减一溢出。
+                        state.goToPage(max(1, page) - 1, recordHistory: true)
                     }
                     inputPageText = String(state.liveState.currentPageIndex + 1)
                 }

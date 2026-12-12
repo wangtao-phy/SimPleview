@@ -474,27 +474,29 @@ class WindowRegistry: NSObject, NSWindowDelegate, ObservableObject {
                 alert.messageText = "是否保存对文档的更改？"
                 alert.informativeText = "如果不保存，您的更改将会丢失。"
                 alert.addButton(withTitle: "保存")
-                alert.addButton(withTitle: "取消")
+                alert.addButton(withTitle: "取消").keyEquivalent = "\u{1B}"
                 alert.addButton(withTitle: "不保存")
-                
-                let response = alert.runModal()
-                
-                if response == .alertFirstButtonReturn {
+
+                switch alert.runModal() {
+                case .alertFirstButtonReturn:
                     guard state.save(sync: true) else { return false }
-                } else if response == .alertSecondButtonReturn {
+                case .alertThirdButtonReturn:
+                    break
+                default:
                     return false
                 }
             }
             
             // 保存弹窗可能运行嵌套事件循环；在最终关闭前读取实际成员。
-            // 关闭普通标签不删除组，禁用窗口管理时也不显示组删除确认。
-            if FeaturePreferences.shared.windowManagement, tabs(in: sender).count == 1 {
+            // 组删除确认只在窗口管理和子开关均开启时生效。
+            let features = FeaturePreferences.shared
+            if features.windowManagement, features.confirmClosingLastTab, tabs(in: sender).count == 1 {
                 let language = UserDefaults.standard.string(forKey: "appLanguage").flatMap(AppLanguage.init(rawValue:)) ?? .zh
                 let groupAlert = NSAlert()
                 groupAlert.messageText = L.s("Delete This Group?", language)
                 groupAlert.informativeText = L.s("Closing Window Removes Group", language)
                 groupAlert.addButton(withTitle: L.s("Delete", language))
-                groupAlert.addButton(withTitle: L.s("Cancel", language))
+                groupAlert.addButton(withTitle: L.s("Cancel", language)).keyEquivalent = "\u{1B}"
                 
                 let response = groupAlert.runModal()
                 return response == .alertFirstButtonReturn
