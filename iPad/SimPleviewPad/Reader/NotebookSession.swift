@@ -13,6 +13,8 @@ struct AnnotationTextRequest: Identifiable {
 @MainActor
 final class NotebookSession: ObservableObject {
     let url: URL
+    let webDAV: WebDAVDocument?
+    var title: String { webDAV?.title ?? url.deletingPathExtension().lastPathComponent }
     let storage = NotebookStorage(recoveryDirectory: URL.documentsDirectory.appendingPathComponent("恢复的笔记", isDirectory: true))
     @Published private(set) var document: PDFDocument?
     @Published private(set) var revision = 0
@@ -34,7 +36,16 @@ final class NotebookSession: ObservableObject {
     @Published var paper = NotebookPaper.blank
     weak var pdfView: PDFView?
     private(set) var softwareRenderer: SoftwarePageRenderer?
-    var isReadOnly: Bool { softwareRenderer != nil }
+    var isReadOnly: Bool { readOnlyMessage != nil }
+    var readOnlyMessage: String? {
+        if softwareRenderer != nil {
+            return "系统原生图形服务暂不可用，已用兼容模式打开。可以翻页、跳页和搜索。连续滚动支持双指缩放。"
+        }
+        if case .webDAV(nil) = version {
+            return "服务器没有提供可校验的 PDF 版本号。此文件以只读方式打开。"
+        }
+        return nil
+    }
     var canvas: PKCanvasView?
     @Published var isUsingTool = false
     private(set) var isNotebook = false
@@ -52,7 +63,12 @@ final class NotebookSession: ObservableObject {
     private var redoEdits: [Edit] = []
     // 只保留有笔迹的页面。普通 PDF 不为每页创建空绘图，擦空后也释放对应条目。
     private var drawings: [ObjectIdentifier: PKDrawing] = [:]
-    private var version: PadFileVersion?
+    private enum Version {
+        case local(PadFileVersion)
+        case webDAV(String?)
+    }
+    private var version: Version?
+    private var remoteWriteBlocked = false
     private var background: Data?
     private var debounce: Task<Void, Never>?
     private var saveTask: Task<Bool, Never>?
@@ -61,7 +77,8 @@ final class NotebookSession: ObservableObject {
     private var isClosed = false
     var dirty: Bool { revision != savedRevision }
 
-    init(url: URL) { self.url = url }
+    init(url: URL) { self.url = url; webDAV = nil }
+    init(webDAV: WebDAVDocument) { url = webDAV.url; self.webDAV = webDAV }
     deinit {
         debounce?.cancel()
         if hasScope { url.stopAccessingSecurityScopedResource() }
@@ -71,7 +88,7 @@ final class NotebookSession: ObservableObject {
         guard document == nil, !isOpening, !isClosed, !Task.isCancelled else { return }
         isOpening = true
         openingFailure = nil
-        hasScope = url.startAccessingSecurityScopedResource()
+        if webDAV == nil { hasScope = url.startAccessingSecurityScopedResource() }
         // 打开失败、任务取消或等待期间关闭，都必须释放本次权限租约。
         // 成功后由 close/deinit 接管，重复进入 open 不重复申请权限。
         defer {
@@ -87,7 +104,16 @@ final class NotebookSession: ObservableObject {
             let nativeRendering = await NativeRenderingCheck.isAvailable()
             try Task.checkCancellation()
             guard !isClosed else { return }
-            let (data, version) = try await storage.read(url)
+            let data: Data, version: Version
+            if let webDAV {
+                let remote = try await webDAV.client.read(webDAV.url)
+                data = remote.data
+                version = .webDAV(remote.tag)
+            } else {
+                let local = try await storage.read(url)
+                data = local.0
+                version = .local(local.1)
+            }
             try Task.checkCancellation()
             guard !isClosed else { return }
             guard let pdf = PDFDocument(data: data), !pdf.isLocked, pdf.pageCount > 0 else {
@@ -166,15 +192,17 @@ final class NotebookSession: ObservableObject {
         edit.redo(self); undoEdits.append(edit); refreshHistory()
     }
     func changed(backgroundChanged: Bool = false) {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, !isClosed else { return }
         if backgroundChanged { background = nil }
         revision += 1
         if !isUsingTool { scheduleSave() }
     }
     func scheduleSave() {
         debounce?.cancel()
+        guard !remoteWriteBlocked else { return }
+        let delay = webDAV == nil ? 1 : 8
         debounce = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard let self, !self.isUsingTool else { return }
             _ = await self.save()
         }
@@ -199,25 +227,48 @@ final class NotebookSession: ObservableObject {
         if let task = saveTask {
             return await task.value
         }
-        guard dirty else { return true }
+        guard dirty, !isClosed else { return true }
         guard let version else { return false }
         do {
             let snapshot = try snapshot(), savingRevision = revision
             isSaving = true
             let task = Task { [self] in
+                let outcome: Result<Version, Error>
                 do {
-                    let newVersion = try await storage.save(snapshot, to: url, expected: version)
-                    self.version = newVersion
+                    switch version {
+                    case .local(let expected):
+                        outcome = .success(.local(try await storage.save(snapshot, to: url, expected: expected)))
+                    case .webDAV(let expected):
+                        guard let webDAV, let expected else {
+                            throw PadError.message("当前 PDF 没有可用的远端版本号，请保留恢复副本。")
+                        }
+                        outcome = .success(.webDAV(try await storage.save(snapshot, to: webDAV, matching: expected)))
+                    }
+                } catch { outcome = .failure(error) }
+                // 先结束任务状态，再发出提示。冲突弹窗出现时已经可以另存恢复副本。
+                saveTask = nil
+                isSaving = false
+                switch outcome {
+                case .success(let confirmed):
+                    self.version = confirmed
                     savedRevision = savingRevision
+                    remoteWriteBlocked = false
                     error = nil
+                    if dirty { scheduleSave() }
                     return true
-                } catch { self.error = error.localizedDescription; return false }
+                case .failure(let error):
+                    if let failure = error as? WebDAVFailure {
+                        switch failure {
+                        case .conflict, .permission, .missing, .login: remoteWriteBlocked = true
+                        default: break
+                        }
+                    }
+                    self.error = error.localizedDescription
+                    return false
+                }
             }
             saveTask = task
-            let ok = await task.value
-            saveTask = nil; isSaving = false
-            if ok && dirty { scheduleSave() }
-            return ok
+            return await task.value
         } catch { self.error = error.localizedDescription; return false }
     }
 
@@ -230,6 +281,26 @@ final class NotebookSession: ObservableObject {
         isClosed = true
         if hasScope { url.stopAccessingSecurityScopedResource(); hasScope = false }
         return true
+    }
+
+    /// 远端不可写时仍能安全返回目录，退出前另存最后一个编辑版本。
+    func closeKeepingRecovery() async -> Bool {
+        guard webDAV != nil, !isSaving else { return false }
+        debounce?.cancel(); debounce = nil
+        isSaving = true
+        defer { isSaving = false }
+        do {
+            while dirty {
+                let keptRevision = revision
+                try await storage.keepRecovery(snapshot(), for: url)
+                if revision == keptRevision { break }
+            }
+            isClosed = true
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            return false
+        }
     }
 
     /// 界面使用从 1 开始的页码，PDFKit 使用从 0 开始的索引。

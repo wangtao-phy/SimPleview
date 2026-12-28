@@ -24,6 +24,8 @@ struct LibraryView: View {
             .tabItem { Label("笔记本", systemImage: "books.vertical") }
             NavigationStack { RecentPDFView(store: recentPDFs) }
                 .tabItem { Label("PDF", systemImage: "doc.richtext") }
+            WebDAVBrowserView()
+                .tabItem { Label("WebDAV", systemImage: "externaldrive.connected.to.line.below") }
         }
         .fileImporter(isPresented: $chooseFolder, allowedContentTypes: [.folder]) { result in
             switch result {

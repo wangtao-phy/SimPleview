@@ -152,15 +152,7 @@ actor NotebookStorage {
 
     func save(_ snapshot: PadSaveSnapshot, to url: URL, expected: PadFileVersion) throws -> PadFileVersion {
         let data = try render(snapshot)
-        var recovery: URL?
-        if let recoveryDirectory {
-            try FileManager.default.createDirectory(at: recoveryDirectory, withIntermediateDirectories: true)
-            let name = String(url.deletingPathExtension().lastPathComponent.prefix(80)) + "-" + recoveryID + ".pdf"
-            let candidate = recoveryDirectory.appendingPathComponent(name)
-            // 先落盘可直接打开的恢复副本；写入失败或进程终止时不依赖内存找回笔记。
-            try data.write(to:candidate,options:.atomic)
-            recovery = candidate
-        }
+        let recovery = try writeRecovery(data, for: url)
         var error: NSError?
         var result: Result<PadFileVersion, Error>?
         NSFileCoordinator().coordinate(writingItemAt: url, options: .forReplacing, error: &error) { target in
@@ -180,5 +172,30 @@ actor NotebookStorage {
         let version = try result.get()
         if let recovery { try? FileManager.default.removeItem(at:recovery) }
         return version
+    }
+
+    func save(_ snapshot: PadSaveSnapshot, to document: WebDAVDocument, matching tag: String) async throws -> String? {
+        guard let recovery = try writeRecovery(render(snapshot), for: document.url) else {
+            throw PadError.message("无法创建 WebDAV 恢复副本。")
+        }
+        let version = try await document.client.put(recovery, at: document.url, expectedTag: tag)
+        try? FileManager.default.removeItem(at: recovery)
+        return version
+    }
+
+    func keepRecovery(_ snapshot: PadSaveSnapshot, for url: URL) throws {
+        guard try writeRecovery(render(snapshot), for: url) != nil else {
+            throw PadError.message("无法创建恢复副本。")
+        }
+    }
+
+    private func writeRecovery(_ data: Data, for url: URL) throws -> URL? {
+        guard let recoveryDirectory else { return nil }
+        try FileManager.default.createDirectory(at: recoveryDirectory, withIntermediateDirectories: true)
+        let name = String(url.deletingPathExtension().lastPathComponent.prefix(80)) + "-" + recoveryID + ".pdf"
+        let recovery = recoveryDirectory.appendingPathComponent(name)
+        // 先保存可直接打开的副本。服务器拒绝写入或连接断开时，文件仍能恢复。
+        try data.write(to: recovery, options: .atomic)
+        return recovery
     }
 }

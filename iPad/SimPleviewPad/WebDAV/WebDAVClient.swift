@@ -1,0 +1,381 @@
+import Foundation
+#if canImport(FoundationXML)
+import FoundationXML
+#endif
+
+struct WebDAVConfiguration: Codable, Sendable {
+    let root: URL
+    let username: String
+    let password: String
+    var indexID: UUID?
+
+    init(address: String, username: String, password: String) throws {
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: address), WebDAVPath.components(of: url) != nil else {
+            throw PadError.message("请输入完整的 HTTPS WebDAV 目录地址。")
+        }
+        let username = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (!username.isEmpty || password.isEmpty), !username.contains(":") else {
+            throw PadError.message("请输入有效的 WebDAV 用户名。")
+        }
+        self.root = WebDAVPath.directory(url)
+        self.username = username
+        self.password = password
+        self.indexID = UUID()
+    }
+}
+
+struct WebDAVEntry: Identifiable, Sendable {
+    let url: URL
+    let title: String
+    let isDirectory: Bool
+    var syncToken: String? = nil
+    var id: URL { url }
+}
+
+struct WebDAVDocument: Identifiable, Sendable {
+    let client: WebDAVClient
+    let url: URL
+    let title: String
+    var id: URL { url }
+}
+
+struct WebDAVClient: Sendable {
+    let configuration: WebDAVConfiguration
+    let session: URLSession
+
+    private static let maxConcurrentRequests = 4
+    private static let sharedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCredentialStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 180
+        config.httpMaximumConnectionsPerHost = maxConcurrentRequests
+        return URLSession(configuration: config, delegate: WebDAVRedirects(), delegateQueue: nil)
+    }()
+
+    init(configuration: WebDAVConfiguration, session: URLSession? = nil) {
+        self.configuration = configuration
+        self.session = session ?? Self.sharedSession
+    }
+
+    struct SearchResults: Sendable {
+        var entries: [WebDAVEntry] = []
+        var scannedFolders = 0
+        var unreadableFolders = 0
+        var reachedResultLimit = false
+    }
+
+    struct DirectoryListing: Sendable {
+        let entries: [WebDAVEntry]
+        let hasUnavailableChildren: Bool
+        let syncToken: String?
+    }
+
+    func list(_ directory: URL) async throws -> [WebDAVEntry] {
+        try await fetchDirectory(directory).entries
+    }
+
+    func fetchDirectory(_ directory: URL) async throws -> DirectoryListing {
+        let directory = WebDAVPath.directory(directory)
+        guard let parent = WebDAVPath.components(of: directory) else { throw WebDAVFailure.location }
+        var request = try makeRequest("PROPFIND", for: directory)
+        request.setValue("1", forHTTPHeaderField: "Depth")
+        request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("""
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:displayname/><D:getcontenttype/><D:sync-token/></D:prop></D:propfind>
+        """.utf8)
+        let (data, _) = try await download(request, limit: 16 * 1024 * 1024, status: 207)
+        var entries: [URL: WebDAVEntry] = [:]
+        var hasUnavailableChildren = false
+        var syncToken: String?
+        for item in try WebDAVListing.parse(data) {
+            guard let url = URL(string: item.href, relativeTo: directory)?.absoluteURL,
+                  let path = WebDAVPath.components(of: url), WebDAVPath.sameHost(url, directory),
+                  path.starts(with: parent), path.count <= parent.count + 1 else { continue }
+            // HTTP 207 可在 XML 内单独报告当前目录或成员的访问错误。
+            if let status = item.status, !(200..<300).contains(status) {
+                if path == parent { throw WebDAVFailure(status: status) }
+                hasUnavailableChildren = true
+                continue
+            }
+            if path == parent {
+                syncToken = item.syncToken
+                continue
+            }
+            let title = item.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 有些服务器省略 resourcetype，但集合地址仍带尾部斜线。
+            let isDirectory = item.isDirectory ?? url.hasDirectoryPath
+            let mediaType = item.contentType?.split(separator: ";", maxSplits: 1).first?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard isDirectory || url.pathExtension.lowercased() == "pdf"
+                || title?.lowercased().hasSuffix(".pdf") == true || mediaType == "application/pdf" else { continue }
+            let resource = isDirectory ? WebDAVPath.directory(url) : url
+            entries[resource] = WebDAVEntry(url: resource,
+                title: title.flatMap { $0.isEmpty ? nil : $0 } ?? url.lastPathComponent,
+                isDirectory: isDirectory, syncToken: isDirectory ? item.syncToken : nil)
+        }
+        let sorted = entries.values.sorted {
+            if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
+            return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+        return DirectoryListing(entries: sorted, hasUnavailableChildren: hasUnavailableChildren, syncToken: syncToken)
+    }
+
+    /// 缓存新鲜时只查本机。更新索引时按目录验证，保留部分遍历已提交的成果。
+    func search(_ text: String, under directory: URL, index: WebDAVIndex? = nil, force: Bool = false,
+                onProgress: @MainActor @Sendable (SearchResults) -> Void) async throws -> SearchResults {
+        let terms = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty else { return SearchResults() }
+        let directory = WebDAVPath.directory(directory)
+        let cached = try? await index?.search(text, under: directory)
+        if !force, let index, let cached, !cached.entries.isEmpty,
+           (try? await index.isFresh(directory)) == true { return cached }
+        // 本机索引没有命中时，直接核对远端。目录快照可能早于服务器上的新增文件。
+        let verifyMiss = cached?.entries.isEmpty == true
+        try? await index?.markStale(directory)
+
+        typealias PendingFolder = (url: URL, token: String?)
+        typealias Scan = (url: URL, listing: Result<DirectoryListing, Error>, indexed: Bool)
+        return try await withThrowingTaskGroup(of: Scan.self) { group in
+            var queue: [PendingFolder] = [(directory, nil)]
+            var visited: Set<URL> = [directory]
+            var cursor = 0, inFlight = 0
+            var result = SearchResults()
+            var indexedAll = index != nil
+            while true {
+                try Task.checkCancellation()
+                while inFlight < Self.maxConcurrentRequests, cursor < queue.count {
+                    let folder = queue[cursor]
+                    cursor += 1
+                    inFlight += 1
+                    group.addTask {
+                        if let index, let cached = try? await index.directory(folder.url,
+                                                                              token: verifyMiss ? nil : folder.token,
+                                                                              force: force || verifyMiss) {
+                            let listing = DirectoryListing(entries: cached, hasUnavailableChildren: false, syncToken: nil)
+                            return (folder.url, .success(listing), true)
+                        }
+                        do {
+                            let listing = try await fetchDirectory(folder.url)
+                            let indexed = if let index { (try? await index.record(listing, at: folder.url)) != nil } else { false }
+                            return (folder.url, .success(listing), indexed)
+                        } catch { return (folder.url, .failure(error), false) }
+                    }
+                }
+                guard let scan = try await group.next() else { break }
+                try Task.checkCancellation()
+                inFlight -= 1
+                result.scannedFolders += 1
+                indexedAll = indexedAll && scan.indexed
+                let previousCount = result.entries.count
+                switch scan.listing {
+                case .success(let folder):
+                    if folder.hasUnavailableChildren { result.unreadableFolders += 1 }
+                    for entry in folder.entries {
+                        if entry.isDirectory {
+                            if visited.insert(entry.url).inserted { queue.append((entry.url, entry.syncToken)) }
+                        } else if !result.reachedResultLimit,
+                                  terms.allSatisfy(entry.title.localizedStandardContains)
+                                    || terms.allSatisfy(entry.url.lastPathComponent.localizedStandardContains) {
+                            if result.entries.count == 200 {
+                                result.reachedResultLimit = true
+                                if index == nil {
+                                    group.cancelAll()
+                                    return result
+                                }
+                                continue
+                            }
+                            result.entries.append(entry)
+                        }
+                    }
+                case .failure(let error):
+                    // 起始目录读不到就报告原因。某个子目录失败时保留其他目录的结果。
+                    if let status = error as? WebDAVFailure {
+                        switch status {
+                        case .missing, .permission: try? await index?.remove(scan.url)
+                        default: break
+                        }
+                    }
+                    if result.scannedFolders == 1 { throw error }
+                    result.unreadableFolders += 1
+                }
+                if result.scannedFolders == 1 || result.entries.count != previousCount
+                    || result.scannedFolders.isMultiple(of: 16) {
+                    await onProgress(result)
+                }
+            }
+            if let index {
+                if indexedAll, result.unreadableFolders == 0 { try? await index.markFresh(directory) }
+                if let cached = try? await index.search(text, under: directory) {
+                    // 已知文件按路径归入上级搜索范围，即使服务器的目录列表缺少对应父子关系。
+                    var shown = Set(result.entries.map(\.url))
+                    for entry in cached.entries where shown.insert(entry.url).inserted {
+                        if result.entries.count == 200 { result.reachedResultLimit = true; break }
+                        result.entries.append(entry)
+                    }
+                    result.reachedResultLimit = result.reachedResultLimit || cached.reachedResultLimit
+                }
+            }
+            return result
+        }
+    }
+
+    func read(_ url: URL) async throws -> (data: Data, tag: String?) {
+        let request = try makeRequest("GET", for: url)
+        let (data, response) = try await download(request, limit: 512 * 1024 * 1024, status: 200)
+        // 重定向到下载站的 ETag 可能只代表 CDN 内容，不能用来覆盖 WebDAV 原文件。
+        let canonical = response.url.map {
+            WebDAVPath.sameHost(url, $0) && WebDAVPath.components(of: url) == WebDAVPath.components(of: $0)
+        } ?? false
+        return (data, canonical ? Self.strongTag(in: response) : nil)
+    }
+
+    func put(_ file: URL, at url: URL, expectedTag: String) async throws -> String? {
+        var request = try makeRequest("PUT", for: url)
+        request.setValue("application/pdf", forHTTPHeaderField: "Content-Type")
+        request.setValue(expectedTag, forHTTPHeaderField: "If-Match")
+        let response: URLResponse
+        do { (_, response) = try await session.upload(for: request, fromFile: file) }
+        catch { throw Self.networkError(error) }
+        guard let http = response as? HTTPURLResponse else { throw WebDAVFailure.response }
+        if http.statusCode == 412 {
+            // 上次上传可能已落到服务器，只是客户端没有收到响应。先验字节再承认已保存。
+            if let current = try? await read(url),
+               try Data(contentsOf: file, options: .mappedIfSafe) == current.data { return current.tag }
+            throw WebDAVFailure.conflict
+        }
+        guard http.statusCode == 200 || http.statusCode == 204 else { throw WebDAVFailure(status: http.statusCode) }
+        if let tag = Self.strongTag(in: http) { return tag }
+        // 响应没有新版本号时，只有读回的数据与本次上传一致才接受其版本号。
+        let current = try await read(url)
+        guard try Data(contentsOf: file, options: .mappedIfSafe) == current.data else { throw WebDAVFailure.conflict }
+        return current.tag
+    }
+
+    private func makeRequest(_ method: String, for url: URL) throws -> URLRequest {
+        guard WebDAVPath.sameHost(url, configuration.root),
+              let path = WebDAVPath.components(of: url),
+              let root = WebDAVPath.components(of: configuration.root),
+              path.starts(with: root) else { throw WebDAVFailure.location }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        if !configuration.username.isEmpty {
+            let pair = Data("\(configuration.username):\(configuration.password)".utf8)
+            request.setValue("Basic \(pair.base64EncodedString())", forHTTPHeaderField: "Authorization")
+        }
+        return request
+    }
+
+    private func download(_ request: URLRequest, limit: Int, status: Int) async throws -> (Data, HTTPURLResponse) {
+        let (file, response): (URL, URLResponse)
+        do { (file, response) = try await session.download(for: request) }
+        catch { throw Self.networkError(error) }
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let http = response as? HTTPURLResponse else { throw WebDAVFailure.response }
+        guard http.statusCode == status else { throw WebDAVFailure(status: http.statusCode) }
+        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        guard let size, size > 0 else { throw WebDAVFailure.response }
+        guard size <= limit else { throw WebDAVFailure.size }
+        return (try Data(contentsOf: file, options: .mappedIfSafe), http)
+    }
+
+    private static func strongTag(in response: HTTPURLResponse) -> String? {
+        guard let tag = response.value(forHTTPHeaderField: "ETag"), tag.count >= 2,
+              tag.first == "\"",
+              tag.last == "\"",
+              tag.dropFirst().dropLast().utf8.allSatisfy({ $0 == 0x21 || (0x23...0x7E).contains($0) || $0 >= 0x80 })
+        else { return nil }
+        return tag
+    }
+
+    private static func networkError(_ error: Error) -> Error {
+        if error is CancellationError || Task.isCancelled { return CancellationError() }
+        return WebDAVFailure.connection
+    }
+}
+
+enum WebDAVPath {
+    static func directoryKey(_ url: URL) throws -> String {
+        guard let parts = components(of: url) else { throw WebDAVFailure.location }
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        let encoded = try parts.map { part in
+            guard let key = part.addingPercentEncoding(withAllowedCharacters: unreserved) else { throw WebDAVFailure.location }
+            return key
+        }
+        return encoded.isEmpty ? "/" : "/" + encoded.joined(separator: "/") + "/"
+    }
+    static func components(of url: URL) -> [String]? {
+        guard url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              let encoded = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedPath else { return nil }
+        var parts: [String] = []
+        for part in encoded.split(separator: "/") {
+            guard let segment = part.removingPercentEncoding,
+                  segment != ".", segment != "..", !segment.contains("/"), !segment.contains("\\"),
+                  !segment.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+            parts.append(segment)
+        }
+        return parts
+    }
+
+    static func sameHost(_ first: URL, _ second: URL) -> Bool {
+        first.scheme?.lowercased() == second.scheme?.lowercased()
+            && first.host?.lowercased() == second.host?.lowercased()
+            && (first.port ?? 443) == (second.port ?? 443)
+    }
+
+    static func directory(_ url: URL) -> URL {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              !parts.percentEncodedPath.hasSuffix("/") else { return url }
+        parts.percentEncodedPath += "/"
+        return parts.url ?? url
+    }
+}
+
+private final class WebDAVRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard task.originalRequest?.httpMethod == "GET", request.httpMethod == "GET",
+              let url = request.url, url.scheme?.lowercased() == "https", url.user == nil, url.password == nil
+        else { completionHandler(nil); return }
+        var copy = request
+        copy.setValue(nil, forHTTPHeaderField: "Authorization")
+        completionHandler(copy)
+    }
+}
+
+enum WebDAVFailure: LocalizedError {
+    case connection, location, response, size, login, permission, missing, conflict, locked, status(Int)
+
+    init(status: Int) {
+        switch status {
+        case 401: self = .login
+        case 403, 405: self = .permission
+        case 404, 410: self = .missing
+        case 409, 412: self = .conflict
+        case 423: self = .locked
+        default: self = .status(status)
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .connection: "无法连接 WebDAV，请检查网络、地址或 HTTPS 证书。"
+        case .location: "WebDAV 路径超出了已连接的目录。"
+        case .response: "WebDAV 返回了空文件或无法读取的目录响应。"
+        case .size: "WebDAV 文件或目录响应超过了可打开的大小。"
+        case .login: "WebDAV 登录失败，请检查用户名与应用密码。"
+        case .permission: "此 WebDAV 帐号没有执行该操作的权限。"
+        case .missing: "WebDAV 上的文件或目录已移走。"
+        case .conflict: "服务器上的 PDF 已修改。你的标注仍保存在本机恢复副本中。"
+        case .locked: "这个 PDF 正被其他客户端锁定，请稍后保存。"
+        case .status(let status): "WebDAV 请求未完成（HTTP \(status)）。"
+        }
+    }
+}

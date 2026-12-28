@@ -28,6 +28,10 @@ struct NotebookReaderView: View {
         _session = StateObject(wrappedValue: NotebookSession(url: url))
         self.onOpened = onOpened
     }
+    init(webDAV: WebDAVDocument) {
+        _session = StateObject(wrappedValue: NotebookSession(webDAV: webDAV))
+        self.onOpened = nil
+    }
     var body: some View {
         Group {
             if let renderer = session.softwareRenderer, session.document != nil {
@@ -53,9 +57,9 @@ struct NotebookReaderView: View {
         // 不给正文添加点击手势，避免与 PencilKit、选字及文内链接争夺触摸。
         .overlay(alignment: .top) { navigationControls.padding(8) }
         .overlay(alignment: .leading) {
-            if session.isReadOnly {
-                Button("兼容阅读 · 只读") {
-                    session.error = "系统原生图形服务暂不可用，已用兼容模式打开。可以滚动、双指缩放、跳页和搜索；手写与标注编辑暂不可用。原 PDF 及其矢量标注没有改动。"
+            if let message = session.readOnlyMessage {
+                Button(session.softwareRenderer == nil ? "WebDAV · 只读" : "兼容阅读 · 只读") {
+                    session.error = message
                 }
                 .font(.caption).modifier(ReaderFloatingControls()).padding(8)
             } else { annotationControls.padding(8) }
@@ -67,6 +71,12 @@ struct NotebookReaderView: View {
         .onChange(of: scenePhase) { _, phase in if phase != .active { Task { await session.save() } } }
         .alert("操作未完成", isPresented: Binding(get: { session.error != nil }, set: { if !$0 { session.error = nil } })) {
             Button("好") { session.error = nil }
+            if session.webDAV != nil && session.dirty {
+                Button("保留恢复副本并关闭") {
+                    session.error = nil
+                    Task { if await session.closeKeepingRecovery() { dismiss() } }
+                }
+            }
         } message: { Text(session.error ?? "") }
         .sheet(item: $session.textRequest) { request in
             AnnotationTextEditor(request: request) { text in session.saveAnnotationText(text, for: request) }
@@ -92,11 +102,11 @@ struct NotebookReaderView: View {
     }
     private var navigationControls: some View {
         HStack(alignment: .top) {
-            Button("书架", systemImage: "chevron.backward") {
+            Button(session.webDAV == nil ? "书架" : "返回 WebDAV", systemImage: "chevron.backward") {
                 Task { if await session.close() { dismiss() } }
             }
             .disabled(session.isSaving)
-            .help(session.url.deletingPathExtension().lastPathComponent)
+            .help(session.title)
             .modifier(ReaderFloatingControls())
             Spacer(minLength: 8)
             HStack(spacing: 0) {
@@ -119,8 +129,8 @@ struct NotebookReaderView: View {
                         Label(session.isSaving ? "保存中…" : session.dirty ? "待保存" : "已保存",
                               systemImage: session.isSaving ? "arrow.trianglehead.2.clockwise" : session.dirty ? "square.and.arrow.down" : "checkmark.circle")
                     }
-                    .disabled(session.isSaving)
-                    .help("表示已写入文件，不代表云端已同步。")
+                    .disabled(session.document == nil || session.isSaving || session.isReadOnly)
+                    .help(session.webDAV == nil ? "表示已写入文件，不代表云端已同步。" : "将修改写回 WebDAV 上的原 PDF")
                     Button("导出可编辑 PDF") { prepareExport(flattened: false) }
                     Button("导出通用矢量 PDF") { prepareExport(flattened: true) }
                     Toggle("允许手指书写", isOn: $session.fingerDrawing).disabled(session.isReadOnly)
