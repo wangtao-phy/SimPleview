@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 #if canImport(FoundationXML)
 import FoundationXML
 #endif
@@ -38,6 +39,11 @@ struct WebDAVDocument: Identifiable, Sendable {
     let url: URL
     let title: String
     var id: URL { url }
+}
+
+enum WebDAVVersion: Sendable {
+    case entityTag(String)
+    case contentHash(SHA256.Digest)
 }
 
 struct WebDAVClient: Sendable {
@@ -224,36 +230,70 @@ struct WebDAVClient: Sendable {
         }
     }
 
-    func read(_ url: URL) async throws -> (data: Data, tag: String?) {
+    func read(_ url: URL) async throws -> (data: Data, version: WebDAVVersion) {
+        let (data, tag) = try await readContents(url)
+        return (data, Self.version(for: data, tag: tag))
+    }
+
+    private func readContents(_ url: URL) async throws -> (data: Data, tag: String?) {
         let request = try makeRequest("GET", for: url)
         let (data, response) = try await download(request, limit: 512 * 1024 * 1024, status: 200)
         // 重定向到下载站的 ETag 可能只代表 CDN 内容，不能用来覆盖 WebDAV 原文件。
-        let canonical = response.url.map {
-            WebDAVPath.sameHost(url, $0) && WebDAVPath.components(of: url) == WebDAVPath.components(of: $0)
-        } ?? false
-        return (data, canonical ? Self.strongTag(in: response) : nil)
+        let canonical = response.url.map { WebDAVPath.sameResource(url, $0) } ?? false
+        return (data, canonical ? Self.strongTag(response.value(forHTTPHeaderField: "ETag")) : nil)
     }
 
-    func put(_ file: URL, at url: URL, expectedTag: String) async throws -> String? {
+    func put(_ file: URL, at url: URL, expected: WebDAVVersion) async throws -> WebDAVVersion {
         var request = try makeRequest("PUT", for: url)
         request.setValue("application/pdf", forHTTPHeaderField: "Content-Type")
-        request.setValue(expectedTag, forHTTPHeaderField: "If-Match")
+        switch expected {
+        case .entityTag(let tag):
+            request.setValue(tag, forHTTPHeaderField: "If-Match")
+        case .contentHash(let expectedHash):
+            // 先查询原地址上的 DAV 属性，再重读正文。下载地址的标识不能用于 PUT。
+            let propertyTag = try? await resourceTag(at: url)
+            try Task.checkCancellation()
+            let current = try await readContents(url)
+            let currentHash = SHA256.hash(data: current.data)
+            if currentHash != expectedHash {
+                // 上次保存可能已到达服务器，只有字节一致时才承认成功。
+                guard try Data(contentsOf: file, options: .mappedIfSafe) == current.data else {
+                    throw WebDAVFailure.conflict
+                }
+                return current.tag.map(WebDAVVersion.entityTag) ?? .contentHash(currentHash)
+            }
+            // 没有精确的服务端版本时，* 只保证文件仍存在。正文核对和上传之间仍可能有并发编辑。
+            request.setValue(current.tag ?? propertyTag ?? "*", forHTTPHeaderField: "If-Match")
+        }
+        try Task.checkCancellation()
         let response: URLResponse
         do { (_, response) = try await session.upload(for: request, fromFile: file) }
         catch { throw Self.networkError(error) }
         guard let http = response as? HTTPURLResponse else { throw WebDAVFailure.response }
-        if http.statusCode == 412 {
-            // 上次上传可能已落到服务器，只是客户端没有收到响应。先验字节再承认已保存。
-            if let current = try? await read(url),
-               try Data(contentsOf: file, options: .mappedIfSafe) == current.data { return current.tag }
-            throw WebDAVFailure.conflict
+        switch http.statusCode {
+        case 200, 204:
+            if let tag = Self.strongTag(http.value(forHTTPHeaderField: "ETag")) { return .entityTag(tag) }
+        case 412: break
+        default: throw WebDAVFailure(status: http.statusCode)
         }
-        guard http.statusCode == 200 || http.statusCode == 204 else { throw WebDAVFailure(status: http.statusCode) }
-        if let tag = Self.strongTag(in: http) { return tag }
-        // 响应没有新版本号时，只有读回的数据与本次上传一致才接受其版本号。
-        let current = try await read(url)
+        // 无新版本号时读回核对。412 也可能来自上次已经落盘、但客户端没收到响应的写入。
+        let current = try await readContents(url)
         guard try Data(contentsOf: file, options: .mappedIfSafe) == current.data else { throw WebDAVFailure.conflict }
-        return current.tag
+        return Self.version(for: current.data, tag: current.tag)
+    }
+
+    private func resourceTag(at url: URL) async throws -> String? {
+        var request = try makeRequest("PROPFIND", for: url)
+        request.setValue("0", forHTTPHeaderField: "Depth")
+        request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("<D:propfind xmlns:D=\"DAV:\"><D:prop><D:getetag/></D:prop></D:propfind>".utf8)
+        let (data, _) = try await download(request, limit: 256 * 1024, status: 207)
+        for item in try WebDAVListing.parse(data) {
+            guard let href = URL(string: item.href, relativeTo: url)?.absoluteURL,
+                  WebDAVPath.sameResource(url, href), item.status.map({ (200..<300).contains($0) }) ?? true else { continue }
+            if let tag = Self.strongTag(item.entityTag) { return tag }
+        }
+        return nil
     }
 
     private func makeRequest(_ method: String, for url: URL) throws -> URLRequest {
@@ -284,8 +324,12 @@ struct WebDAVClient: Sendable {
         return (try Data(contentsOf: file, options: .mappedIfSafe), http)
     }
 
-    private static func strongTag(in response: HTTPURLResponse) -> String? {
-        guard let tag = response.value(forHTTPHeaderField: "ETag"), tag.count >= 2,
+    private static func version(for data: Data, tag: String?) -> WebDAVVersion {
+        tag.map(WebDAVVersion.entityTag) ?? .contentHash(SHA256.hash(data: data))
+    }
+
+    private static func strongTag(_ value: String?) -> String? {
+        guard let tag = value?.trimmingCharacters(in: .whitespaces), tag.count >= 2,
               tag.first == "\"",
               tag.last == "\"",
               tag.dropFirst().dropLast().utf8.allSatisfy({ $0 == 0x21 || (0x23...0x7E).contains($0) || $0 >= 0x80 })
@@ -329,6 +373,11 @@ enum WebDAVPath {
             && (first.port ?? 443) == (second.port ?? 443)
     }
 
+    static func sameResource(_ first: URL, _ second: URL) -> Bool {
+        guard sameHost(first, second), let path = components(of: first) else { return false }
+        return path == components(of: second)
+    }
+
     static func directory(_ url: URL) -> URL {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
               !parts.percentEncodedPath.hasSuffix("/") else { return url }
@@ -346,6 +395,7 @@ private final class WebDAVRedirects: NSObject, URLSessionTaskDelegate {
         else { completionHandler(nil); return }
         var copy = request
         copy.setValue(nil, forHTTPHeaderField: "Authorization")
+        copy.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         completionHandler(copy)
     }
 }

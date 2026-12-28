@@ -47,10 +47,11 @@ private actor DocumentCoverCache {
 }
 
 struct DocumentCoverView: View {
-    let url: URL
+    let url: URL?
     let title: String
     var folder = false
     var revision = 0
+    var detail: String?
     @State private var image: UIImage?
     var body: some View {
         VStack(spacing: 8) {
@@ -66,10 +67,11 @@ struct DocumentCoverView: View {
             .frame(height: 190)
             Text(title).font(.subheadline).lineLimit(2).frame(height: 40, alignment: .top)
                 .frame(maxWidth: .infinity)
+            if let detail { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
         }
         .contentShape(Rectangle())
         .task(id: revision) {
-            guard !folder else { return }
+            guard !folder, let url else { return }
             let data = await DocumentCoverCache.shared.cover(url)
             guard !Task.isCancelled else { return }
             image = data.flatMap(UIImage.init(data:))
@@ -78,5 +80,6 @@ struct DocumentCoverView: View {
         .onDisappear { image = nil }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
+        .accessibilityValue(detail ?? "")
     }
 }

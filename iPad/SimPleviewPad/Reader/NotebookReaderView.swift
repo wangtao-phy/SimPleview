@@ -23,14 +23,16 @@ struct NotebookReaderView: View {
     @State private var preparing = false
     @State private var searching = false
     @State private var chat = false
+    @State private var pendingWebDAVAction: WebDAVAction?
+    private enum WebDAVAction { case save, close }
     var onOpened: (() -> Void)?
     init(url: URL, onOpened: (() -> Void)? = nil) {
         _session = StateObject(wrappedValue: NotebookSession(url: url))
         self.onOpened = onOpened
     }
-    init(webDAV: WebDAVDocument) {
+    init(webDAV: WebDAVDocument, onOpened: (() -> Void)? = nil) {
         _session = StateObject(wrappedValue: NotebookSession(webDAV: webDAV))
-        self.onOpened = nil
+        self.onOpened = onOpened
     }
     var body: some View {
         Group {
@@ -58,7 +60,7 @@ struct NotebookReaderView: View {
         .overlay(alignment: .top) { navigationControls.padding(8) }
         .overlay(alignment: .leading) {
             if let message = session.readOnlyMessage {
-                Button(session.softwareRenderer == nil ? "WebDAV · 只读" : "兼容阅读 · 只读") {
+                Button("兼容阅读 · 只读") {
                     session.error = message
                 }
                 .font(.caption).modifier(ReaderFloatingControls()).padding(8)
@@ -67,7 +69,10 @@ struct NotebookReaderView: View {
         .overlay(alignment: .bottomTrailing) { pageControls.padding(8) }
         .ignoresSafeArea(.keyboard)
         .interactiveDismissDisabled()
-        .task { await session.open(); if session.document != nil { onOpened?() } }
+        .task { await session.open() }
+        .onChange(of: session.document != nil) { _, ready in
+            if ready { onOpened?() }
+        }
         .onChange(of: scenePhase) { _, phase in if phase != .active { Task { await session.save() } } }
         .alert("操作未完成", isPresented: Binding(get: { session.error != nil }, set: { if !$0 { session.error = nil } })) {
             Button("好") { session.error = nil }
@@ -78,6 +83,19 @@ struct NotebookReaderView: View {
                 }
             }
         } message: { Text(session.error ?? "") }
+        .alert("写回 WebDAV 原文件？", isPresented: Binding(
+            get: { pendingWebDAVAction != nil }, set: { if !$0 { pendingWebDAVAction = nil } }
+        ), presenting: pendingWebDAVAction) { action in
+            Button("核对后写回") { perform(action, confirmed: true) }
+            if action == .close {
+                Button("保留本机副本并关闭") {
+                    Task { if await session.closeKeepingRecovery() { dismiss() } }
+                }
+            }
+            Button("取消", role: .cancel) { }
+        } message: { _ in
+            Text("服务器未提供可用于自动写回的版本标识。应用会先保留本机副本并核对原文件。保存期间，请避免在其他设备同时编辑这份 PDF。")
+        }
         .sheet(item: $session.textRequest) { request in
             AnnotationTextEditor(request: request) { text in session.saveAnnotationText(text, for: request) }
         }
@@ -103,7 +121,7 @@ struct NotebookReaderView: View {
     private var navigationControls: some View {
         HStack(alignment: .top) {
             Button(session.webDAV == nil ? "书架" : "返回 WebDAV", systemImage: "chevron.backward") {
-                Task { if await session.close() { dismiss() } }
+                perform(.close)
             }
             .disabled(session.isSaving)
             .help(session.title)
@@ -124,12 +142,13 @@ struct NotebookReaderView: View {
                     Button("删除当前页", systemImage: "trash", role: .destructive) { deletePage = true }.disabled(session.isReadOnly || (session.document?.pageCount ?? 0) < 2)
                     Divider()
                     Button {
-                        Task { await session.save() }
+                        perform(.save)
                     } label: {
-                        Label(session.isSaving ? "保存中…" : session.dirty ? "待保存" : "已保存",
-                              systemImage: session.isSaving ? "arrow.trianglehead.2.clockwise" : session.dirty ? "square.and.arrow.down" : "checkmark.circle")
+                        Label("保存", systemImage: session.isSaving ? "arrow.trianglehead.2.clockwise"
+                              : session.dirty ? "square.and.arrow.down" : "checkmark.circle")
                     }
                     .disabled(session.document == nil || session.isSaving || session.isReadOnly)
+                    .accessibilityValue(saveStatus)
                     .help(session.webDAV == nil ? "表示已写入文件，不代表云端已同步。" : "将修改写回 WebDAV 上的原 PDF")
                     Button("导出可编辑 PDF") { prepareExport(flattened: false) }
                     Button("导出通用矢量 PDF") { prepareExport(flattened: true) }
@@ -137,6 +156,30 @@ struct NotebookReaderView: View {
                 } label: { Label("更多", systemImage: "ellipsis.circle") }.disabled(preparing)
             }
             .modifier(ReaderFloatingControls())
+        }
+    }
+
+    private var saveStatus: String {
+        if session.isSaving { return "保存中" }
+        if session.hasCurrentRecovery { return "本机已暂存，待写回" }
+        return session.dirty ? "待保存" : "已保存"
+    }
+
+    private func perform(_ action: WebDAVAction, confirmed: Bool = false) {
+        if !confirmed, session.dirty, session.requiresWebDAVConfirmation {
+            pendingWebDAVAction = action
+            return
+        }
+        Task {
+            switch action {
+            case .save: await session.save(allowCompatibilityWrite: confirmed)
+            case .close:
+                if await session.close(allowCompatibilityWrite: confirmed) {
+                    dismiss()
+                } else if !confirmed, session.requiresWebDAVConfirmation, session.error == nil {
+                    pendingWebDAVAction = .close
+                }
+            }
         }
     }
 

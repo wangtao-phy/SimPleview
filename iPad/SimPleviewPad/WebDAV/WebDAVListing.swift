@@ -9,6 +9,7 @@ final class WebDAVListing: NSObject, XMLParserDelegate {
         var href = ""
         var name: String?
         var contentType: String?
+        var entityTag: String?
         var syncToken: String?
         var isDirectory: Bool?
         var status: Int?
@@ -55,7 +56,7 @@ final class WebDAVListing: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         switch stack.last {
-        case "href", "displayname", "getcontenttype", "sync-token", "status": break
+        case "href", "displayname", "getcontenttype", "getetag", "sync-token", "status": break
         default: return
         }
         guard text.utf8.count + string.utf8.count <= 16_384 else { parser.abortParsing(); return }
@@ -76,6 +77,8 @@ final class WebDAVListing: NSObject, XMLParserDelegate {
             if !text.isEmpty { properties.name = text }
         case ["multistatus", "response", "propstat", "prop", "getcontenttype"]:
             if !text.isEmpty { properties.contentType = text }
+        case ["multistatus", "response", "propstat", "prop", "getetag"]:
+            properties.entityTag = text
         case ["multistatus", "response", "propstat", "prop", "sync-token"]:
             let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !token.isEmpty { properties.syncToken = token }
@@ -86,6 +89,7 @@ final class WebDAVListing: NSObject, XMLParserDelegate {
         case ["multistatus", "response", "propstat"] where (200..<300).contains(propertyStatus):
             item.name = properties.name ?? item.name
             item.contentType = properties.contentType ?? item.contentType
+            item.entityTag = properties.entityTag ?? item.entityTag
             item.syncToken = properties.syncToken ?? item.syncToken
             item.isDirectory = properties.isDirectory ?? item.isDirectory
             item.hasProperties = true

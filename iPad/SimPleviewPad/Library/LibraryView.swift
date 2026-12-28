@@ -22,9 +22,9 @@ struct LibraryView: View {
                     }
             }
             .tabItem { Label("笔记本", systemImage: "books.vertical") }
-            NavigationStack { RecentPDFView(store: recentPDFs) }
+            NavigationStack { RecentPDFView(store: recentPDFs, library: library) }
                 .tabItem { Label("PDF", systemImage: "doc.richtext") }
-            WebDAVBrowserView()
+            WebDAVBrowserView(recentPDFs: recentPDFs)
                 .tabItem { Label("WebDAV", systemImage: "externaldrive.connected.to.line.below") }
         }
         .fileImporter(isPresented: $chooseFolder, allowedContentTypes: [.folder]) { result in
@@ -155,42 +155,145 @@ struct LibraryFolderView: View {
 
 struct RecentPDFView: View {
     @ObservedObject var store: RecentPDFStore
+    @ObservedObject var library: NotebookLibrary
     @StateObject private var opening = OriginalFileOpening()
     @State private var coverRevision = 0
-    var body: some View {
-        ScrollView {
-            if store.entries.isEmpty {
-                ContentUnavailableView("还没有打开过 PDF", systemImage: "doc", description: Text("选择“打开文件”，在原文件上阅读和标注。"))
+    @State private var category: Category = .files
+    @State private var imports: [LibraryEntry]?
+    @State private var scannedRevision: Int?
+    @State private var opened: ReaderFile?
+
+    private enum Category: String, CaseIterable {
+        case files = "iCloud 与本机"
+        case webDAV = "WebDAV"
+        case imported = "已导入"
+    }
+
+    private enum ReaderFile: Identifiable {
+        case webDAV(WebDAVDocument), imported(LibraryEntry)
+
+        var id: URL {
+            switch self {
+            case .imported(let entry): entry.url
+            case .webDAV(let entry): entry.url
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 200), spacing: 20)], spacing: 20) {
-                ForEach(store.entries) { entry in
-                    Button {
-                        do { opening.opened = LibraryEntry(url: try store.url(for: entry), folder: false) }
-                        catch { store.error = "此文件暂时无法访问，请通过“打开文件”重新选择。" }
-                    } label: {
-                        if let url = try? store.url(for: entry) {
-                            DocumentCoverView(url: url, title: entry.title, revision: coverRevision)
-                        } else {
-                            Label(entry.title, systemImage: "doc.badge.ellipsis").frame(height: 230)
+        }
+    }
+
+    private struct ImportRequest: Equatable {
+        let category: Category
+        let revision: Int
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("PDF 来源", selection: $category) {
+                ForEach(Category.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 520)
+            .padding(.horizontal, 20)
+
+            ScrollView {
+                if category == .imported && imports == nil {
+                    ProgressView("正在读取导入文件…").padding(24)
+                } else if let emptyMessage {
+                    ContentUnavailableView(emptyMessage.title, systemImage: "doc", description: Text(emptyMessage.hint))
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 200), spacing: 20)], spacing: 20) {
+                        switch category {
+                        case .files: originalCovers
+                        case .webDAV: webDAVCovers
+                        case .imported: importedCovers
                         }
                     }
-                    .buttonStyle(.plain)
-                    .contextMenu { Button("移除记录", systemImage: "clock.badge.xmark") { store.remove(entry) } }
+                    .padding(20)
                 }
             }
-            .padding(20)
+            .refreshable {
+                if category == .imported { await loadImports() }
+            }
         }
-        .navigationTitle("最近打开的 PDF")
-        .toolbar { Button("打开文件", systemImage: "doc.badge.plus") { opening.begin() } }
+        .navigationTitle("PDF")
+        .toolbar {
+            Button("打开文件", systemImage: "doc.badge.plus") {
+                category = .files
+                opening.begin()
+            }
+        }
         .sheet(isPresented: $opening.pickerPresented, onDismiss: opening.didDismiss) {
             OriginalPDFPicker { opening.didSelect($0) }
         }
         .fullScreenCover(item: $opening.opened, onDismiss: { coverRevision += 1 }) { entry in
             NotebookReaderView(url: entry.url, onOpened: { store.record(entry.url) })
         }
+        .fullScreenCover(item: $opened, onDismiss: { coverRevision += 1 }) { file in
+            switch file {
+            case .webDAV(let document): NotebookReaderView(webDAV: document, onOpened: { store.record(document) })
+            case .imported(let entry): NotebookReaderView(url: entry.url)
+            }
+        }
+        .task(id: ImportRequest(category: category, revision: library.revision)) {
+            if category == .imported && scannedRevision != library.revision { await loadImports() }
+        }
         .alert("文件记录", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
             Button("好") { store.error = nil }
         } message: { Text(store.error ?? "") }
+    }
+
+    private func loadImports() async {
+        let revision = library.revision
+        if let files = try? await library.importedPDFs(), !Task.isCancelled, revision == library.revision {
+            imports = files
+            scannedRevision = revision
+        }
+    }
+
+    private var emptyMessage: (title: String, hint: String)? {
+        switch category {
+        case .files where store.entries.isEmpty: ("还没有打开过 PDF", "点“打开文件”选择 iCloud Drive 或本机 PDF。")
+        case .webDAV where store.webDAVEntries.isEmpty: ("还没有打开过 WebDAV PDF", "在 WebDAV 页面打开 PDF 后，会在这里出现。")
+        case .imported where imports?.isEmpty == true: ("还没有导入的 PDF", "在“笔记本”页面可导入 PDF 副本。")
+        default: nil
+        }
+    }
+
+    private var originalCovers: some View {
+        ForEach(store.entries) { entry in
+            let url = try? store.url(for: entry)
+            Button {
+                if let url { opening.opened = LibraryEntry(url: url, folder: false) }
+                else { store.error = "此文件暂时无法访问，请通过“打开文件”重新选择。" }
+            } label: {
+                DocumentCoverView(url: url, title: entry.title, revision: coverRevision,
+                                  detail: url.map { store.sourceTitle(for: entry, url: $0) })
+            }
+            .buttonStyle(.plain)
+            .contextMenu { Button("移除记录", systemImage: "clock.badge.xmark") { store.remove(entry) } }
+        }
+    }
+
+    private var webDAVCovers: some View {
+        ForEach(store.webDAVEntries) { entry in
+            Button {
+                do { opened = .webDAV(try store.document(for: entry)) }
+                catch { store.error = error.localizedDescription }
+            } label: {
+                // 书架只显示已打开过的路径，不为封面再下载远端 PDF。
+                DocumentCoverView(url: nil, title: entry.title, detail: entry.url.deletingLastPathComponent().lastPathComponent)
+            }
+            .buttonStyle(.plain)
+            .contextMenu { Button("移除记录", systemImage: "clock.badge.xmark") { store.remove(entry) } }
+        }
+    }
+
+    private var importedCovers: some View {
+        ForEach(imports ?? []) { entry in
+            Button { opened = .imported(entry) } label: {
+                DocumentCoverView(url: entry.url, title: entry.title, revision: coverRevision)
+            }
+            .buttonStyle(.plain)
+        }
     }
 }
 

@@ -41,11 +41,13 @@ final class NotebookSession: ObservableObject {
         if softwareRenderer != nil {
             return "系统原生图形服务暂不可用，已用兼容模式打开。可以翻页、跳页和搜索。连续滚动支持双指缩放。"
         }
-        if case .webDAV(nil) = version {
-            return "服务器没有提供可校验的 PDF 版本号。此文件以只读方式打开。"
-        }
         return nil
     }
+    var requiresWebDAVConfirmation: Bool {
+        if case .webDAV(.contentHash) = version { return true }
+        return false
+    }
+    var hasCurrentRecovery: Bool { dirty && recoveryRevision == revision }
     var canvas: PKCanvasView?
     @Published var isUsingTool = false
     private(set) var isNotebook = false
@@ -65,9 +67,10 @@ final class NotebookSession: ObservableObject {
     private var drawings: [ObjectIdentifier: PKDrawing] = [:]
     private enum Version {
         case local(PadFileVersion)
-        case webDAV(String?)
+        case webDAV(WebDAVVersion)
     }
     private var version: Version?
+    private var recoveryRevision: Int?
     private var remoteWriteBlocked = false
     private var background: Data?
     private var debounce: Task<Void, Never>?
@@ -108,7 +111,7 @@ final class NotebookSession: ObservableObject {
             if let webDAV {
                 let remote = try await webDAV.client.read(webDAV.url)
                 data = remote.data
-                version = .webDAV(remote.tag)
+                version = .webDAV(remote.version)
             } else {
                 let local = try await storage.read(url)
                 data = local.0
@@ -199,7 +202,7 @@ final class NotebookSession: ObservableObject {
     }
     func scheduleSave() {
         debounce?.cancel()
-        guard !remoteWriteBlocked else { return }
+        guard !remoteWriteBlocked || requiresWebDAVConfirmation else { return }
         let delay = webDAV == nil ? 1 : 8
         debounce = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
@@ -222,27 +225,33 @@ final class NotebookSession: ObservableObject {
         return PadSaveSnapshot(background: background, drawings: byPage)
     }
 
-    /// 关闭与自动保存共用一个任务。保存期间仍可书写；成功只确认该次快照的版本。
-    @discardableResult func save() async -> Bool {
-        if let task = saveTask {
-            return await task.value
+    /// 关闭与自动保存共用一个任务。兼容模式在用户确认前只保存本机恢复副本。
+    @discardableResult func save(allowCompatibilityWrite: Bool = false) async -> Bool {
+        while let task = saveTask {
+            let ok = await task.value
+            if !ok || !allowCompatibilityWrite { return ok }
         }
         guard dirty, !isClosed else { return true }
         guard let version else { return false }
+        let recoveryOnly = requiresWebDAVConfirmation && !allowCompatibilityWrite
+        if recoveryOnly && hasCurrentRecovery { return true }
         do {
             let snapshot = try snapshot(), savingRevision = revision
             isSaving = true
             let task = Task { [self] in
-                let outcome: Result<Version, Error>
+                let outcome: Result<Version?, Error>
                 do {
                     switch version {
                     case .local(let expected):
                         outcome = .success(.local(try await storage.save(snapshot, to: url, expected: expected)))
                     case .webDAV(let expected):
-                        guard let webDAV, let expected else {
-                            throw PadError.message("当前 PDF 没有可用的远端版本号，请保留恢复副本。")
+                        guard let webDAV else { throw WebDAVFailure.location }
+                        if recoveryOnly {
+                            try await storage.keepRecovery(snapshot, for: url)
+                            outcome = .success(nil)
+                        } else {
+                            outcome = .success(.webDAV(try await storage.save(snapshot, to: webDAV, matching: expected)))
                         }
-                        outcome = .success(.webDAV(try await storage.save(snapshot, to: webDAV, matching: expected)))
                     }
                 } catch { outcome = .failure(error) }
                 // 先结束任务状态，再发出提示。冲突弹窗出现时已经可以另存恢复副本。
@@ -250,11 +259,16 @@ final class NotebookSession: ObservableObject {
                 isSaving = false
                 switch outcome {
                 case .success(let confirmed):
-                    self.version = confirmed
-                    savedRevision = savingRevision
-                    remoteWriteBlocked = false
-                    error = nil
-                    if dirty { scheduleSave() }
+                    if let confirmed {
+                        self.version = confirmed
+                        savedRevision = savingRevision
+                        recoveryRevision = nil
+                        remoteWriteBlocked = false
+                        error = nil
+                    } else {
+                        recoveryRevision = savingRevision
+                    }
+                    if dirty && !hasCurrentRecovery { scheduleSave() }
                     return true
                 case .failure(let error):
                     if let failure = error as? WebDAVFailure {
@@ -272,10 +286,11 @@ final class NotebookSession: ObservableObject {
         } catch { self.error = error.localizedDescription; return false }
     }
 
-    func close() async -> Bool {
+    func close(allowCompatibilityWrite: Bool = false) async -> Bool {
         debounce?.cancel(); debounce = nil
         while dirty {
-            guard await save() else { return false }
+            guard !requiresWebDAVConfirmation || allowCompatibilityWrite else { return false }
+            guard await save(allowCompatibilityWrite: allowCompatibilityWrite) else { return false }
             await Task.yield()
         }
         isClosed = true
@@ -290,9 +305,10 @@ final class NotebookSession: ObservableObject {
         isSaving = true
         defer { isSaving = false }
         do {
-            while dirty {
+            while dirty && !hasCurrentRecovery {
                 let keptRevision = revision
                 try await storage.keepRecovery(snapshot(), for: url)
+                recoveryRevision = keptRevision
                 if revision == keptRevision { break }
             }
             isClosed = true

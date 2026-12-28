@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct WebDAVBrowserView: View {
+    let recentPDFs: RecentPDFStore
     @State private var configuration: WebDAVConfiguration?
     @State private var index: WebDAVIndex?
     @State private var editing = false
@@ -11,7 +12,7 @@ struct WebDAVBrowserView: View {
             Group {
                 if let configuration {
                     WebDAVFolderView(client: WebDAVClient(configuration: configuration), index: index,
-                                     directory: configuration.root, title: "WebDAV")
+                                     directory: configuration.root, title: "WebDAV", onOpened: recentPDFs.record)
                         .id(configuration.indexID)
                 } else {
                     ContentUnavailableView {
@@ -33,6 +34,7 @@ struct WebDAVBrowserView: View {
                 WebDAVConnectionForm(configuration: configuration) { value in
                     if let value { try WebDAVKeychain.save(value) } else { try WebDAVKeychain.remove() }
                     let oldIndex = index
+                    recentPDFs.replaceWebDAVConnection(configuration, with: value)
                     setConnection(value)
                     Task { await oldIndex?.discard() }
                     editing = false
@@ -146,6 +148,7 @@ private struct WebDAVFolderView: View {
     let index: WebDAVIndex?
     let directory: URL
     let title: String
+    let onOpened: (WebDAVDocument) -> Void
     @State private var opened: WebDAVDocument?
     @State private var text = ""
     @State private var refreshID: UUID?
@@ -195,7 +198,8 @@ private struct WebDAVFolderView: View {
                 ForEach(result.entries) { entry in
                     if entry.isDirectory {
                         NavigationLink {
-                            WebDAVFolderView(client: client, index: index, directory: entry.url, title: entry.title)
+                            WebDAVFolderView(client: client, index: index, directory: entry.url,
+                                             title: entry.title, onOpened: onOpened)
                         } label: {
                             Label(entry.title, systemImage: "folder")
                         }
@@ -243,7 +247,9 @@ private struct WebDAVFolderView: View {
         .searchable(text: $text, prompt: "搜索此目录及子目录的 PDF 文件名")
         .refreshable { refreshID = UUID() }
         .task(id: request) { await load(request) }
-        .fullScreenCover(item: $opened) { NotebookReaderView(webDAV: $0) }
+        .fullScreenCover(item: $opened) { document in
+            NotebookReaderView(webDAV: document, onOpened: { onOpened(document) })
+        }
     }
 
     private func load(_ request: Query) async {

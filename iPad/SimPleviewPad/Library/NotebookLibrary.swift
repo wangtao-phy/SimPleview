@@ -1,7 +1,7 @@
 import SwiftUI
 import PDFKit
 
-struct LibraryEntry: Identifiable {
+struct LibraryEntry: Identifiable, Sendable {
     let url: URL
     let folder: Bool
     var id: URL { url }
@@ -13,6 +13,8 @@ struct LibraryEntry: Identifiable {
     @Published var revision = 0
     @Published var error: String?
     private var scoped: URL?
+    private static let importKey = "padImportedPDFBookmarks"
+    private var importedBookmarks = UserDefaults.standard.array(forKey: importKey) as? [Data] ?? []
     deinit { scoped?.stopAccessingSecurityScopedResource() }
     init() {
         root = URL.documentsDirectory.appendingPathComponent("SimPleview 笔记", isDirectory: true)
@@ -83,20 +85,29 @@ struct LibraryEntry: Identifiable {
         try move(entry, to: target)
     }
     private func move(_ entry: LibraryEntry, to target: URL) throws {
+        let tracked = trackedImports(under: entry.url)
         var coordinatorError: NSError?, operationError: Error?
         let coordinator = NSFileCoordinator()
         coordinator.coordinate(writingItemAt: entry.url, options: .forMoving, writingItemAt: target, options: [], error: &coordinatorError) { source,destination in
             do { try FileManager.default.moveItem(at: source, to: destination) } catch { operationError = error }
         }
         if let error = coordinatorError ?? operationError as NSError? { throw error }
+        for (index, relativePath) in tracked {
+            let destination = relativePath.reduce(target) { $0.appendingPathComponent($1) }
+            if let bookmark = try? destination.bookmarkData(options: .minimalBookmark) { importedBookmarks[index] = bookmark }
+        }
+        if !tracked.isEmpty { persistImports() }
         revision += 1
     }
     func remove(_ entry: LibraryEntry) throws {
+        let tracked = trackedImports(under: entry.url)
         var coordinatorError: NSError?, operationError: Error?
         NSFileCoordinator().coordinate(writingItemAt: entry.url, options: .forDeleting, error: &coordinatorError) { target in
             do { try FileManager.default.removeItem(at: target) } catch { operationError = error }
         }
         if let error = coordinatorError ?? operationError as NSError? { throw error }
+        for index in tracked.map(\.index).reversed() { importedBookmarks.remove(at: index) }
+        if !tracked.isEmpty { persistImports() }
         revision += 1
     }
     func importPDF(_ source: URL, into directory: URL) throws {
@@ -111,6 +122,80 @@ struct LibraryEntry: Identifiable {
             } catch { operationError = error }
         }
         if let error = coordinatorError ?? operationError as NSError? { throw error }
+        if let bookmark = try? target.bookmarkData(options: .minimalBookmark) {
+            importedBookmarks.append(bookmark)
+            persistImports()
+        }
         revision += 1
+    }
+
+    func importedPDFs() async throws -> [LibraryEntry] {
+        let scan = Task.detached(priority: .utility) { [root, importedBookmarks] in
+            try Self.findImports(in: root, bookmarks: importedBookmarks)
+        }
+        return try await withTaskCancellationHandler {
+            try await scan.value
+        } onCancel: {
+            scan.cancel()
+        }
+    }
+
+    private func trackedImports(under url: URL) -> [(index: Int, relativePath: [String])] {
+        let prefix = url.standardizedFileURL.pathComponents
+        return importedBookmarks.enumerated().compactMap { index, data in
+            guard let path = Self.resolveImport(data)?.standardizedFileURL.pathComponents,
+                  path.starts(with: prefix) else { return nil }
+            return (index, Array(path.dropFirst(prefix.count)))
+        }
+    }
+
+    private func persistImports() {
+        UserDefaults.standard.set(importedBookmarks, forKey: Self.importKey)
+    }
+
+    private nonisolated static func resolveImport(_ data: Data) -> URL? {
+        var stale = false
+        return try? URL(resolvingBookmarkData: data, options: [], bookmarkDataIsStale: &stale)
+    }
+
+    private nonisolated static func findImports(in root: URL, bookmarks: [Data]) throws -> [LibraryEntry] {
+        let accessed = root.startAccessingSecurityScopedResource()
+        defer { if accessed { root.stopAccessingSecurityScopedResource() } }
+        let files = FileManager.default
+        var imported: [URL: URL] = [:]
+        for bookmark in bookmarks {
+            try Task.checkCancellation()
+            guard let url = resolveImport(bookmark) else { continue }
+            let access = url.startAccessingSecurityScopedResource()
+            // 标准化的地址只用于去重；打开文件时仍交给阅读器原有授权的 URL。
+            if files.fileExists(atPath: url.path) { imported[url.standardizedFileURL] = url }
+            if access { url.stopAccessingSecurityScopedResource() }
+        }
+
+        // 旧版没有导入记录。只检查笔记目录内已在本机的 PDF，按创建笔记本时写入的纸张标识区分。
+        let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .ubiquitousItemDownloadingStatusKey]
+        let recovery = URL.documentsDirectory.appendingPathComponent("恢复的笔记", isDirectory: true).standardizedFileURL
+        let notebookKeywords = Set(NotebookPaper.allCases.map(\.keyword))
+        if let entries = files.enumerator(at: root, includingPropertiesForKeys: Array(keys),
+                                          options: [.skipsHiddenFiles, .skipsPackageDescendants]) {
+            for case let candidate as URL in entries {
+                try Task.checkCancellation()
+                let url = candidate.standardizedFileURL
+                if url == recovery { entries.skipDescendants(); continue }
+                guard url.pathExtension.lowercased() == "pdf", imported[url] == nil,
+                      let info = try? candidate.resourceValues(forKeys: keys), info.isSymbolicLink != true,
+                      info.ubiquitousItemDownloadingStatus != .notDownloaded else { continue }
+                let legacyImport = autoreleasepool {
+                    guard let document = PDFDocument(url: candidate) else { return false }
+                    let keywords = document.documentAttributes?[PDFDocumentAttribute.keywordsAttribute] as? [String] ?? []
+                    return notebookKeywords.isDisjoint(with: keywords)
+                }
+                if legacyImport { imported[url] = candidate }
+            }
+        }
+        return imported.values.map { LibraryEntry(url: $0, folder: false) }.sorted {
+            let order = $0.title.localizedStandardCompare($1.title)
+            return order == .orderedSame ? $0.url.path < $1.url.path : order == .orderedAscending
+        }
     }
 }
