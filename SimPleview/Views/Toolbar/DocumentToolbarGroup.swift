@@ -1,9 +1,12 @@
+import AppKit
 import SwiftUI
 
 /// 专门负责文档全局操作的工具栏组件（包括旋转、对比、浏览器打开、幻灯片、侧边栏切换等）
 struct DocumentToolbarGroup: CustomizableToolbarContent {
     @ObservedObject var state: AppState
     @ObservedObject var uiState: UIState
+    @AppStorage(SlideshowPointerStyle.preferenceKey) private var slideshowPointer = SlideshowPointerStyle.off
+    @State private var showsPointerOptions = false
     
     var body: some CustomizableToolbarContent {
         // 独立原生手绘按钮（带滑块下拉）
@@ -50,10 +53,36 @@ struct DocumentToolbarGroup: CustomizableToolbarContent {
         }
         
         ToolbarItem(id: "Slideshow", placement: .primaryAction) {
-            Button(action: { uiState.isSlideshowActive.toggle() }) { 
+            Button {
+                if NSApp.currentEvent?.modifierFlags.contains(.option) == true || NSEvent.modifierFlags.contains(.option) {
+                    showsPointerOptions.toggle()
+                } else {
+                    showsPointerOptions = false
+                    uiState.isSlideshowActive.toggle()
+                }
+            } label: {
                 Label(uiState.isSlideshowActive ? state.L("Exit Slideshow") : state.L("Enter Slideshow"), systemImage: uiState.isSlideshowActive ? "pause.circle.fill" : "play.circle") 
             }
             .disabled(state.fileURL == nil)
+            .help(state.L("Slideshow Pointer Toolbar Help"))
+            .popover(isPresented: $showsPointerOptions, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(SlideshowPointerStyle.allCases, id: \.self) { style in
+                        Button {
+                            state.selectSlideshowPointer(style)
+                            showsPointerOptions = false
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "checkmark").opacity(slideshowPointer == style ? 1 : 0)
+                                Text(state.L(style.title))
+                                Spacer(minLength: 12)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .padding(10)
+            }
         }
         
         ToolbarItem(id: "Finder", placement: .primaryAction) {

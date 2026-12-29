@@ -272,6 +272,8 @@ final class AppState: NSObject, ObservableObject, PDFViewDelegate {
     var cancellables = Set<AnyCancellable>()
     
     var eventMonitor: Any? // 存 macOS 的原生事件监听器指针
+    var activeSlideshowPointer: SlideshowPointerStyle = .off
+    weak var slideshowPointerView: SlideshowPointerView?
     var savedDisplayMode: PDFDisplayMode = .singlePageContinuous
     var savedBackgroundColor: PlatformColor = .clear
 #if os(macOS)
@@ -322,6 +324,7 @@ final class AppState: NSObject, ObservableObject, PDFViewDelegate {
     func cleanup() {
         guard !isClosed else { return }
         isClosed = true
+        stopSlideshowControls()
         filePanel?.cancel(nil)
         filePanel = nil
         autosaveTask?.cancel()
@@ -374,12 +377,6 @@ final class AppState: NSObject, ObservableObject, PDFViewDelegate {
         AppState.removeInstance(self)
         // 精读标签检查完成后，才允许回收已关闭文档的阅读记录。
         readingTracker.trimRecordsCache()
-        if let monitor = eventMonitor {
-            #if os(macOS)
-            NSEvent.removeMonitor(monitor)
-            #endif
-        }
-        
         // 【切断引信】：无论当前 AppState 是否被某些系统底层闭包隐性持有，
         // 在窗口关闭的这一刻，彻底斩断它所有的内部事件流监听，杜绝僵尸对象响应事件！
         cancellables.forEach { $0.cancel() }

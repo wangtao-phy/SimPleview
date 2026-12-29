@@ -47,6 +47,21 @@ extension ReaderCommandRouter {
             [.toggleLeftSidebar, .toggleRightSidebar], [.goBack, .previousPage, .nextPage],
             [.zoomIn, .zoomOut, .actualSize, .fitPage], [.compareView, .slideshow, .search]
         ])
+        let pointer = NSMenuItem(title: L.s("Slideshow Pointer", currentLanguage), action: nil, keyEquivalent: "")
+        pointer.identifier = NSUserInterfaceItemIdentifier("simpleview.standard.Slideshow Pointer")
+        let pointerMenu = NSMenu(title: pointer.title)
+        pointerMenu.delegate = self
+        for style in SlideshowPointerStyle.allCases {
+            let item = NSMenuItem(title: L.s(style.title, currentLanguage), action: #selector(selectSlideshowPointer(_:)), keyEquivalent: "")
+            item.target = self
+            item.identifier = NSUserInterfaceItemIdentifier("simpleview.standard." + style.title)
+            item.representedObject = style.rawValue
+            pointerMenu.addItem(item)
+        }
+        pointer.submenu = pointerMenu
+        if let slideshow = view.items.firstIndex(where: { $0.identifier?.rawValue == "simpleview.command.slideshow" }) {
+            view.insertItem(pointer, at: slideshow + 1)
+        }
         view.addItem(.separator())
         let toolbar = NSMenuItem(title: L.s("Customize Toolbar...", currentLanguage), action: #selector(NSWindow.runToolbarCustomizationPalette(_:)), keyEquivalent: "")
         toolbar.identifier = NSUserInterfaceItemIdentifier("simpleview.standard.Customize Toolbar...")

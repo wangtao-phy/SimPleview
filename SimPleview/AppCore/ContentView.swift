@@ -89,6 +89,17 @@ struct ContentView: View {
                 state.exitPresentationMode(uiState: uiState)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { notification in
+            if let window = notification.object as? NSWindow, window === hostingWindow, uiState.isSlideshowActive {
+                window.makeFirstResponder(state.pdfView)
+                state.refreshSlideshowPointer()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { notification in
+            if let window = notification.object as? NSWindow, window === hostingWindow, uiState.isSlideshowActive {
+                uiState.isSlideshowActive = false
+            }
+        }
         .popover(isPresented: $uiState.isShowingAnnotationEditor) {
             AnnotationEditorView(state: state, uiState: uiState)
         }
@@ -107,6 +118,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { notification in
             if let window = notification.object as? NSWindow, window === hostingWindow {
                 state.updateReadingTracking()
+                state.refreshSlideshowPointer()
                 if state.isHibernating {
                     state.wakeUp()
                 } else {
@@ -119,6 +131,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
             if let window = notification.object as? NSWindow, window === hostingWindow {
                 state.readingTracker.stopTracking(owner: ObjectIdentifier(state))
+                state.slideshowPointerView?.hideMarker()
                 state.scheduleHibernation()
             }
         }
@@ -203,6 +216,23 @@ struct ContentView: View {
                     AIChatView(state: state, uiState: uiState)
                         .transition(.move(edge: .bottom))
                         .zIndex(2)
+                }
+            }
+            .overlay {
+                if uiState.isSlideshowActive {
+                    SlideshowPointerOverlay(state: state)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                            state.slideshowPointerView?.hideMarker()
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                            state.refreshSlideshowPointer()
+                        }
+                        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+                            state.slideshowPointerView?.hideMarker()
+                        }
                 }
             }
             // 放映时让页面占满可用空间；退出放映后自动恢复状态栏。

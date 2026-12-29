@@ -166,6 +166,11 @@ final class ReaderCommandRouter: NSObject, NSMenuItemValidation, NSMenuDelegate 
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        if menu.items.first?.action == #selector(selectSlideshowPointer(_:)) {
+            let selected = SlideshowPointerStyle.preferred.rawValue
+            for item in menu.items { item.state = item.representedObject as? String == selected ? .on : .off }
+            return
+        }
         menu.removeAllItems()
         for url in NSDocumentController.shared.recentDocumentURLs.prefix(20) {
             let item = NSMenuItem(title: url.lastPathComponent, action: #selector(openRecent(_:)), keyEquivalent: "")
@@ -180,6 +185,13 @@ final class ReaderCommandRouter: NSObject, NSMenuItemValidation, NSMenuDelegate 
     @objc func selectLanguage(_ item: NSMenuItem) {
         guard let raw = item.representedObject as? String, AppLanguage(rawValue: raw) != nil else { return }
         UserDefaults.standard.set(raw, forKey: "appLanguage")
+    }
+
+    @objc func selectSlideshowPointer(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String, let style = SlideshowPointerStyle(rawValue: raw) else { return }
+        let reader = state ?? (NSApp.mainWindow?.windowController as? AppWindowController)?.appState
+        if let reader { reader.selectSlideshowPointer(style) }
+        else { SlideshowPointerStyle.preferred = style }
     }
 
     func perform(_ action: ShortcutAction) {

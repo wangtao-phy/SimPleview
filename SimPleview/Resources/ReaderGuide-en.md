@@ -58,6 +58,8 @@
 
 **Present.** Use the slideshow button to start, arrow keys to turn pages, and `Esc` to leave. Right-click the toolbar to customize its buttons and their order.
 
+**Slideshow pointer.** Option-click the slideshow button or use View → Slideshow Pointer to choose a red, green, or orange dot, a crosshair, or a baton. Press `P` during the slideshow to show or hide it temporarily. The pointer is drawn in the presentation window and can appear when that window is shared.
+
 ## Reading records, tasks, and focus
 
 **Reading records.** Enable reading records in General settings to use Record in the right sidebar. Reading Tools → History opens reading history and statistics. Settings → Reading controls the storage location and charts. Open the global author library from Reading Tools.
