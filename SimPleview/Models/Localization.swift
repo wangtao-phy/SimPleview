@@ -337,8 +337,6 @@ struct L {
             "Open File": [.zh: "打开文件", .en: "Open File"],
             "Language": [.zh: "语言", .en: "Language"],
             "Switch Language": [.zh: "切换语言", .en: "Switch Language"],
-            "Annotation Editor": [.zh: "调整标注", .en: "Edit Annotation"],
-            "Delete Annotation": [.zh: "删除标注", .en: "Delete Annotation"],
             "Done": [.zh: "完成", .en: "Done"],
             "Core Features": [.zh: "核心功能", .en: "Core"],
             "Color Selection": [.zh: "颜色选择", .en: "Colors"],

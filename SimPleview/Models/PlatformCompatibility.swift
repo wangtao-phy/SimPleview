@@ -16,7 +16,6 @@ extension PlatformColor {
     static var platformRed: PlatformColor { .systemRed }
     static var platformGreen: PlatformColor { .systemGreen }
     static var platformPurple: PlatformColor { .systemPurple }
-    static var platformControlBackground: PlatformColor { .controlBackgroundColor }
     static var platformClear: PlatformColor { .clear }
 }
 

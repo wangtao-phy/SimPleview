@@ -192,13 +192,7 @@ extension AppState {
         // 它的 tile cache（图块缓存）会发生坐标错乱，导致较小或较大比例的页面直接被裁切掉或者渲染成白屏。
         self.pdfView.displaysPageBreaks = true
         
-        // 2. 根据当前的 MemoryMode 策略动态设置插值质量。
-        // 性能模式下使用 .high 获取无瑕画质，节约模式下使用 .low 极大降低瓦片缓存导致的内存飙升。
-        let policy = MemoryMode.current.policy
-        self.pdfView.interpolationQuality = policy.interpolationQuality
-        #if os(macOS)
-        self.pdfView.pageShadowsEnabled = policy.pageShadowsEnabled
-        #endif
+        pdfView.applyMemoryMode(.current)
         
         // 3. 统一采用 cropBox 进行展示（这是学术界和出版界的标准，避免把出血线和裁切标记显示出来）
         self.pdfView.displayBox = .cropBox

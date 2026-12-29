@@ -50,7 +50,6 @@ final class SlideshowPointerView: NSView {
 
     private let marker = SlideshowPointerMark(frame: NSRect(x: 0, y: 0, width: 80, height: 80))
     private let batonShaft = CAShapeLayer()
-    private var edgeTracking: NSTrackingArea?
     private var previousCursor: NSCursor?
     private var restoresCursorRects = false
     private var cursorObserver: CFRunLoopObserver?
@@ -70,6 +69,10 @@ final class SlideshowPointerView: NSView {
         marker.wantsLayer = true
         marker.isHidden = true
         addSubview(marker)
+        // AppKit 会随可见区域变化调整追踪范围。
+        addTrackingArea(NSTrackingArea(rect: .zero,
+                                      options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect, .enabledDuringMouseDrag],
+                                      owner: self, userInfo: nil))
     }
 
     @available(*, unavailable)
@@ -83,17 +86,6 @@ final class SlideshowPointerView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         refreshPosition()
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let edgeTracking { removeTrackingArea(edgeTracking) }
-        guard window != nil else { edgeTracking = nil; return }
-        let area = NSTrackingArea(rect: .zero,
-                                  options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect, .enabledDuringMouseDrag],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        edgeTracking = area
     }
 
     // 指示器只绘制画面，点击和拖动继续交给阅读视图。

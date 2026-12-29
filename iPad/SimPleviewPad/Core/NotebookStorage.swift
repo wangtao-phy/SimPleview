@@ -27,13 +27,14 @@ actor NotebookStorage {
     private let recoveryDirectory: URL?
     private let recoveryID = UUID().uuidString
     init(recoveryDirectory: URL? = nil) { self.recoveryDirectory = recoveryDirectory }
-    /// 图像仅用于本地缩略图和用户主动发起的视觉读取；PDF 保存始终使用矢量。
-    func images(_ snapshot: PadSaveSnapshot, pages: [Int], maximumDimension: CGFloat = 1536) throws -> [AIImageInput] {
+    /// 缩略图和翻页预览使用临时位图；PDF 中的笔迹仍按矢量保存。
+    func pageImages(_ snapshot: PadSaveSnapshot, pages: [Int], maximumDimension: CGFloat) throws -> [Int: Data] {
         guard maximumDimension.isFinite, maximumDimension >= 1, maximumDimension <= 4096 else {
             throw PadError.message("页面图像尺寸无效。")
         }
         guard let document = PDFDocument(data: snapshot.background), pages.count <= 2 else { throw PadError.message("页面批次无效。") }
-        return try pages.map { index in
+        var images: [Int: Data] = [:]
+        for index in pages {
             try Task.checkCancellation()
             guard let page = document.page(at: index), let reference = page.pageRef else { throw PadError.message("无法读取页面。") }
             let bounds = page.bounds(for: .cropBox), rotated = page.rotation % 180 != 0
@@ -53,8 +54,9 @@ actor NotebookStorage {
             guard let destination = CGImageDestinationCreateWithData(data,UTType.jpeg.identifier as CFString,1,nil) else { throw PadError.message("JPEG 编码失败。") }
             CGImageDestinationAddImage(destination,image,[kCGImageDestinationLossyCompressionQuality:0.82] as CFDictionary)
             guard CGImageDestinationFinalize(destination) else { throw PadError.message("JPEG 编码失败。") }
-            return AIImageInput(pageNumber:index+1,jpeg:data as Data)
+            images[index] = data as Data
         }
+        return images
     }
     func search(_ data: Data, text: String) throws -> [Int] {
         guard let document = PDFDocument(data: data) else { return [] }

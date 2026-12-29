@@ -22,7 +22,6 @@ struct NotebookReaderView: View {
     @State private var exporting = false
     @State private var preparing = false
     @State private var searching = false
-    @State private var chat = false
     @State private var pendingWebDAVAction: WebDAVAction?
     private enum WebDAVAction { case save, close }
     var onOpened: (() -> Void)?
@@ -112,7 +111,6 @@ struct NotebookReaderView: View {
         } message: { Text("本页内容和手写笔迹将一同删除。") }
         .sheet(isPresented: $pages) { PageListView(session: session) }
         .sheet(isPresented: $searching) { PDFSearchView(session: session) }
-        .sheet(isPresented: $chat) { PadChatView(session: session) }
         .fileExporter(isPresented: $exporting, document: export, contentType: .pdf, defaultFilename: session.url.deletingPathExtension().lastPathComponent) { result in
             if case .failure(let error) = result { session.error = error.localizedDescription }
             export = nil
@@ -130,7 +128,6 @@ struct NotebookReaderView: View {
             HStack(spacing: 0) {
                 Button("页面", systemImage: "square.grid.2x2") { pages = true }
                 Button("搜索", systemImage: "magnifyingglass") { searching = true }
-                Button("AI", systemImage: "bubble.left.and.text.bubble.right") { chat = true }
                 Menu {
                     Text(session.url.deletingPathExtension().lastPathComponent)
                     Picker("翻页效果", selection: $session.pageTurning) {
@@ -321,7 +318,7 @@ private struct PagePreview: View {
         }.frame(width:64,height:88)
         .task {
             // 仅为可见行生成小图，离开行时释放，不缓存整本书的高分辨率页面。
-            guard let data = try? await storage.images(snapshot,pages:[index],maximumDimension:176).first?.jpeg,
+            guard let data = try? await storage.pageImages(snapshot, pages: [index], maximumDimension: 176)[index],
                   !Task.isCancelled else { return }
             image = UIImage(data:data)
         }

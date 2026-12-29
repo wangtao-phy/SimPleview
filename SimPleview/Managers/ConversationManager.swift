@@ -134,15 +134,4 @@ class ConversationManager: ObservableObject {
         if let error { lastError = "对话保存失败：" + error }
         return error == nil
     }
-
-    func deleteSession(id: UUID, documentID: String) {
-        writer.sync {}
-        let url = directory(for: documentID).appendingPathComponent("\(id.uuidString).json")
-        do {
-            try FileManager.default.removeItem(at: url)
-            _ = failures.withLock { $0.removeValue(forKey: url) }
-            _ = failedWrites.withLock { $0.removeValue(forKey: url) }
-            try? FileManager.default.removeItem(at: url.appendingPathExtension("meta"))
-        } catch { lastError = error.localizedDescription }
-    }
 }

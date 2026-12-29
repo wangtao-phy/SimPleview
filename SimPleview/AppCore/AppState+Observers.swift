@@ -228,15 +228,7 @@ extension AppState {
                 }
                 let width = AnnotationDefaults.lineWidth()
                 if self.currentLineWidth != width { self.currentLineWidth = width }
-                // 同步内存模式渲染策略
-                let policy = MemoryMode.current.policy
-                if self.pdfView.interpolationQuality != policy.interpolationQuality {
-                    self.pdfView.interpolationQuality = policy.interpolationQuality
-                    #if os(macOS)
-                    self.pdfView.pageShadowsEnabled = policy.pageShadowsEnabled
-                    #endif
-                    self.pdfView.setPlatformNeedsDisplay()
-                }
+                self.pdfView.applyMemoryMode(.current)
             }
             .store(in: &cancellables)
             

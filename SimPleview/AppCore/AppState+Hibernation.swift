@@ -17,15 +17,11 @@ extension AppState {
         // 如果已经睡着了，就不管了
         guard !isHibernating else { return }
         
-        var timeoutSeconds: Double = 0
         // [性能/自定义/节约模式统一]：从偏好设置里读取用户设定的阈值，默认 20 分钟
         let timeoutStr = UserDefaults.standard.string(forKey: "hibernationTimeoutStr") ?? "20"
-        let trimmed = timeoutStr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty, let minutes = Double(trimmed), minutes.isFinite, minutes > 0 {
-            timeoutSeconds = min(minutes, 7 * 24 * 60) * 60.0
-        } else {
-            return // 从不休眠
-        }
+        guard let minutes = Double(timeoutStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+              minutes.isFinite, minutes > 0 else { return }
+        let timeoutSeconds = min(minutes, 7 * 24 * 60) * 60
         
         // [核心概念：DispatchWorkItem]
         // 它可以把一段闭包代码打包成一个对象。相比直接用 DispatchQueue.async，
@@ -61,7 +57,7 @@ extension AppState {
         
         thumbnailManager.suspend()
         searchManager.cancelSearch()
-        if MemoryMode.current.policy.allowsHibernation {
+        if MemoryMode.current.suspendsPageCacheWhenIdle {
             // 不改变页间距、不强制重排，也不清理其他窗口。保留缩略图以便立即返回。
             pdfView.scanCache.suspend()
         }

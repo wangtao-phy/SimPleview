@@ -1,64 +1,72 @@
+import AppKit
 import SwiftUI
 import PDFKit
 
-/// [教程注释：演示与全屏模式]
+/// 原生全屏切换期间保留阅读布局，即使切换请求尚未完成又反向切换。
+final class SlideshowLayout {
+    let columnVisibility: NavigationSplitViewVisibility
+    let showRightSidebar: Bool
+    let displayMode: PDFDisplayMode
+    let displayBox: PDFDisplayBox
+    let displaysPageBreaks: Bool
+    let backgroundColor: NSColor
+    let autoScales: Bool
+    let scaleFactor: CGFloat
+    let titleVisibility: NSWindow.TitleVisibility
+    let titlebarAppearsTransparent: Bool
+    let toolbarVisible: Bool?
+    let tabbingMode: NSWindow.TabbingMode
+    private(set) var transition: UInt = 0
+
+    init(window: NSWindow, pdfView: PDFView, uiState: UIState) {
+        columnVisibility = uiState.columnVisibility
+        showRightSidebar = uiState.showRightSidebar
+        displayMode = pdfView.displayMode
+        displayBox = pdfView.displayBox
+        displaysPageBreaks = pdfView.displaysPageBreaks
+        backgroundColor = pdfView.backgroundColor
+        autoScales = pdfView.autoScales
+        scaleFactor = pdfView.scaleFactor
+        titleVisibility = window.titleVisibility
+        titlebarAppearsTransparent = window.titlebarAppearsTransparent
+        toolbarVisible = window.toolbar?.isVisible
+        tabbingMode = window.tabbingMode
+    }
+
+    func beginTransition() -> UInt {
+        transition &+= 1
+        return transition
+    }
+}
+
 extension AppState {
-    
-    // MARK: - Presentation Mode
-    
-    /// 进入放映模式 (Slide Show)
-    ///
-    /// 最合理稳健的实现逻辑：
-    /// 1. 不使用 SwiftUI 的 .toolbar(.hidden)，因为它会和 AppKit 原生的全屏机制产生冲突。
-    /// 2. 不使用将视图拔出创建新全屏窗口的做法，这会导致 SwiftUI 的约束失效，引发画面缩角。
-    /// 3. 我们直接在原生的 Window 上触发 `toggleFullScreen`，并暴力隐藏它的标题栏和工具栏。
-    /// 4. 针对标签页（Tab Bar）残留的顽疾，我们采用禁用机制 (`tabbingMode = .disallowed`)，从根本上剥夺窗口显示标签的权利。
     func enterPresentationMode(uiState: UIState) {
-        #if os(macOS)
-        guard let window = pdfView.window else { return }
-        
-        // 1. 备份：将当前的侧边栏状态、排版模式等存起来，以便退出时恢复
-        uiState.savedColumnVisibility = uiState.columnVisibility
-        uiState.savedShowRightSidebar = uiState.showRightSidebar
-        self.savedDisplayMode = self.pdfView.displayMode
-        
-        // 临时关闭自动缩放，防止在变形期间出现闪烁和巨大的性能消耗
-        self.pdfView.autoScales = false
-        
-        // 2. 将左右侧栏全部收起，腾出最大空间给 PDF
+        guard !isClosed, let window = pdfView.window else { return }
+        let layout = slideshowLayout ?? SlideshowLayout(window: window, pdfView: pdfView, uiState: uiState)
+        let transition = layout.beginTransition()
+        slideshowLayout = layout
+        pdfView.autoScales = false
         uiState.columnVisibility = .detailOnly
         uiState.showRightSidebar = false
-        
-        // 使用异步队列，等待侧边栏收起的动画开始后再进行全屏切换，防止动画冲突
+
+        // 先让侧栏开始收起，再由当前 AppKit 窗口进入原生全屏。
         DispatchQueue.main.async { [weak self, weak window, weak uiState] in
-            guard let self, !self.isClosed, let win = window, win === self.pdfView.window,
+            guard let self, !self.isClosed, self.slideshowLayout === layout, layout.transition == transition,
+                  let win = window, win === self.pdfView.window,
                   let uiState, uiState.isSlideshowActive else { return }
-            
-            // 3. 将 PDF 的排版强制切换成“幻灯片排版”：每次只显示完整的一页，并去掉页面之间的灰色背景
+
             self.pdfView.displayMode = .singlePage
             self.pdfView.displayBox = .cropBox
             self.pdfView.displaysPageBreaks = false
-            self.savedBackgroundColor = self.pdfView.backgroundColor
             self.pdfView.backgroundColor = .black
-            
-            // 4. 暴力隐藏所有原生的 Mac 窗口边框、标题和按钮
             win.titleVisibility = .hidden
             win.titlebarAppearsTransparent = true
             win.toolbar?.isVisible = false
             win.makeFirstResponder(self.pdfView)
-            
-            // 5. [核心修复：标签栏残留问题]
-            // MacOS 默认会在全屏或多窗口时尝试合并标签页，这可能导致顶部出现一条空隙或标签栏。
-            // 通过设置 tabbingMode = .disallowed，我们从根源上告诉系统：“这个窗口绝对不允许拥有标签页”。
-            if #available(macOS 10.12, *) {
-                self.savedTabbingMode = win.tabbingMode
-                win.tabbingMode = .disallowed
-            }
-            
-            // 6. 触发系统的全屏动画
+            win.tabbingMode = .disallowed
             if !win.styleMask.contains(.fullScreen) { win.toggleFullScreen(nil) }
-            
-            // 窗口级鼠标事件不依赖 PDFKit 子视图向上转发；鼠标事件始终继续交给 AppKit。
+
+            // PDFKit 的内部视图可能直接接收鼠标事件，放映窗口仍需跟踪指示器。
             if self.eventMonitor == nil {
                 let events: NSEvent.EventTypeMask = [.keyDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
                 self.eventMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self, weak win, weak uiState] event in
@@ -80,66 +88,50 @@ extension AppState {
                 }
             }
             self.showSlideshowPointer(.preferred)
-            
-            // 8. 等全屏动画完全结束后（大约0.8秒），重新开启自动缩放，让幻灯片完美填满黑屏
+
+            // 等原生全屏动画稳定后贴合整页，避免切换中重复缩放。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak uiState] in
-                guard let self, !self.isClosed else { return }
-                if uiState?.isSlideshowActive == true && self.pdfView.document != nil { 
-                    self.pdfView.autoScales = true 
-                }
+                guard let self, !self.isClosed, self.slideshowLayout === layout, layout.transition == transition,
+                      uiState?.isSlideshowActive == true, self.pdfView.document != nil else { return }
+                self.pdfView.autoScales = true
             }
         }
-        #endif
     }
-    
-    /// 退出演示模式
-    ///
-    /// 核心原则是“原样奉还”。之前藏起来的、修改过的属性，全部逆向恢复。
+
     func exitPresentationMode(uiState: UIState) {
-        #if os(macOS)
         stopSlideshowControls()
-        guard let window = pdfView.window else { return }
-        
-        // 1. 关闭自动缩放，防止退出全屏动画中画面乱飘
-        self.pdfView.autoScales = false
-        
-        // 2. 恢复标签页权限（退出放映后，允许系统重新展示标签栏）
-        if #available(macOS 10.12, *) {
-            window.tabbingMode = self.savedTabbingMode
-        }
-        
-        // 3. 触发系统的退出全屏动画
+        guard let layout = slideshowLayout, let window = pdfView.window else { return }
+        let transition = layout.beginTransition()
+        pdfView.autoScales = false
+        window.tabbingMode = layout.tabbingMode
         if window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
-        
-        // 4. 等待动画基本完成（全屏动画通常不到 0.5 秒），然后再恢复 UI 细节
+
+        // 读者的页面设置和缩放属于放映之前的布局，窗口缩回后再恢复。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak window, weak uiState] in
-            guard let self, !self.isClosed, let win = window, win === self.pdfView.window,
-                  uiState?.isSlideshowActive == false else { return }
-            
-            // 恢复 PDF 排版和背景
-            self.pdfView.displayMode = self.savedDisplayMode
-            self.pdfView.displaysPageBreaks = true
-            self.pdfView.backgroundColor = self.savedBackgroundColor
-            
-            // 恢复 Mac 窗口边框、标题、工具栏
-            win.titleVisibility = .visible
-            win.titlebarAppearsTransparent = false
-            win.toolbar?.isVisible = true
-            
-            if let uiState = uiState {
-                // 恢复之前的左右边栏显示状态
-                uiState.columnVisibility = uiState.savedColumnVisibility
-                uiState.showRightSidebar = uiState.savedShowRightSidebar
-            }
-            
-            // 再等一瞬，让侧边栏布局稳定后恢复自动缩放。
-            // （需要等侧边栏动画结束后再缩放，否则布局还没稳定）
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak uiState] in
-                guard let self, !self.isClosed, uiState?.isSlideshowActive == false else { return }
-                if self.pdfView.document != nil { self.pdfView.autoScales = true }
+            guard let self, !self.isClosed, self.slideshowLayout === layout, layout.transition == transition,
+                  let win = window, win === self.pdfView.window,
+                  let uiState, !uiState.isSlideshowActive else { return }
+
+            self.pdfView.displayMode = layout.displayMode
+            self.pdfView.displayBox = layout.displayBox
+            self.pdfView.displaysPageBreaks = layout.displaysPageBreaks
+            self.pdfView.backgroundColor = layout.backgroundColor
+            win.titleVisibility = layout.titleVisibility
+            win.titlebarAppearsTransparent = layout.titlebarAppearsTransparent
+            if let visible = layout.toolbarVisible { win.toolbar?.isVisible = visible }
+            uiState.columnVisibility = layout.columnVisibility
+            uiState.showRightSidebar = layout.showRightSidebar
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak win, weak uiState] in
+                guard let self, !self.isClosed, self.slideshowLayout === layout, layout.transition == transition,
+                      let win, win === self.pdfView.window,
+                      uiState?.isSlideshowActive == false else { return }
+                self.slideshowLayout = nil
+                guard self.pdfView.document != nil else { return }
+                self.pdfView.autoScales = layout.autoScales
+                if !layout.autoScales { self.pdfView.scaleFactor = layout.scaleFactor }
             }
         }
-        #endif
     }
 
     func selectSlideshowPointer(_ style: SlideshowPointerStyle) {

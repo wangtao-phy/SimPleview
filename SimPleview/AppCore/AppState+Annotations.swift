@@ -93,16 +93,6 @@ extension AppState {
         }
     }
     
-    var currentColorName: String {
-        let color = currentColor
-        if color == .platformBlue { return L("Blue") }
-        if color == .platformRed { return L("Red") }
-        if color == .platformYellow { return L("Yellow") }
-        if color == .platformGreen { return L("Green") }
-        if color == .platformPurple { return L("Purple") }
-        return L("Color")
-    }
-    
     // MARK: - PDFViewDelegate (PDF 引擎渲染底层委托)
     // [教程注释：原生选中拦截]
     // [教程注释：接管鼠标碰撞检测]

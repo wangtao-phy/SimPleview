@@ -6,6 +6,15 @@ import os
 import AppKit
 
 extension CustomPDFView {
+    func applyMemoryMode(_ mode: MemoryMode) {
+        let quality = mode.interpolationQuality
+        let shadows = mode.pageShadowsEnabled
+        guard interpolationQuality != quality || pageShadowsEnabled != shadows else { return }
+        if interpolationQuality != quality { interpolationQuality = quality }
+        if pageShadowsEnabled != shadows { pageShadowsEnabled = shadows }
+        needsDisplay = true
+    }
+
     // MARK: - macOS Custom Menu Logic
     
     /// 确保在视图被销毁时清理所有 KVO 和通知监听器，防止僵尸回调崩溃
@@ -305,16 +314,9 @@ struct PDFKitRepresentable: NSViewRepresentable {
             scrollView.focusRingType = .none
         }
         
-        let policy = MemoryMode.current.policy
-        pdfView.interpolationQuality = policy.interpolationQuality
-        pdfView.pageShadowsEnabled = policy.pageShadowsEnabled
-        
-        // [极致节约]：如果在节约模式下，取消页面边缘的额外绘制缓冲
-        if !MemoryMode.isPerformance {
-            pdfView.displaysPageBreaks = false
-        } else {
-            pdfView.displaysPageBreaks = true
-        }
+        let memoryMode = MemoryMode.current
+        pdfView.applyMemoryMode(memoryMode)
+        pdfView.displaysPageBreaks = memoryMode == .performance
         
         return pdfView
     }

@@ -49,24 +49,6 @@ final class DocumentManager: ObservableObject {
         savedFileVersion = version
     }
 
-    // MARK: - Bookmark Management (书签权限管理)
-    // 苹果系统有极其严格的沙盒机制。用户选择了一个文件授权给你，重启 App 之后，这个 URL 就作废了！
-    // 所以我们需要把那个 URL 的底层权限打包成“书签 (Bookmark Data)”，存进系统偏好设置。下次通过书签还原出带权限的 URL。
-    //
-    // [注意] updateOpenedRecent 从未被调用，因此 OpenedPDFBookmarks 字典始终为空，下面的书签链路目前是惰性 no-op。
-    // 实际的窗口恢复由 applicationDidFinishLaunching 中的 SavedWindowGroups（纯路径）承担。
-    // 若日后启用 App Sandbox，需在此处重新挂入“写入书签”的逻辑。
-    
-    /// 当文档被显式关闭时，从持久化历史中移除它的书签权限
-    func removeFromOpenedRecent(url: URL?) {
-        #if os(macOS)
-        guard let path = url?.path else { return }
-        var dict = UserDefaults.standard.dictionary(forKey: "OpenedPDFBookmarks") as? [String: Data] ?? [:]
-        dict.removeValue(forKey: path)
-        UserDefaults.standard.set(dict, forKey: "OpenedPDFBookmarks")
-        #endif
-    }
-    
     /// 保存和关闭共用一个同步结果。图片使用应用模态另存为面板，直到用户完成
     /// 或取消才返回；调用者不能把“面板已出现”误认为“文件已经保存”。
     /// isSaving 防止面板的嵌套事件循环重入保存。后台休眠不弹图片导出面板。
@@ -89,10 +71,7 @@ final class DocumentManager: ObservableObject {
         defer {
             if accessing { url.stopAccessingSecurityScopedResource() }
             isSaving = false
-            // 只操作本次保存对应的监视器，不影响随后打开的新文档。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak monitor] in
-                monitor?.isSelfSaving = false
-            }
+            monitor?.isSelfSaving = false
         }
         do {
             if isImage {
@@ -132,18 +111,11 @@ final class DocumentManager: ObservableObject {
 
     // MARK: - Security Scoped Resources Access
     
-    // 负责申请和释放沙盒权限，防止应用崩溃
+    /// 切换文档时释放上一份文档的安全访问租约。
     func handleDocumentAccess(url: URL) -> Bool {
         let accessing = url.startAccessingSecurityScopedResource()
-        // macOS 是单窗口结构，所以如果换了新文件，一定要把旧文件的访问锁释放掉
-        if let oldURL = macOSAccessingURL {
-            oldURL.stopAccessingSecurityScopedResource()
-        }
-        if accessing {
-            macOSAccessingURL = url
-        } else {
-            macOSAccessingURL = nil
-        }
+        macOSAccessingURL?.stopAccessingSecurityScopedResource()
+        macOSAccessingURL = accessing ? url : nil
         return accessing
     }
 
@@ -153,7 +125,6 @@ final class DocumentManager: ObservableObject {
         exportPanel?.cancel(nil)
         exportPanel = nil
         // 停止事件源；描述符由取消回调独立关闭，随后释放安全访问租约。
-        fileMonitor?.stop()
         fileMonitor = nil
         
         macOSAccessingURL?.stopAccessingSecurityScopedResource()

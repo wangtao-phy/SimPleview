@@ -1,11 +1,7 @@
 import Foundation
 import PDFKit
-import SwiftUI
-import UniformTypeIdentifiers
 import os
 
-
-/// 统一的日志输出器，替代散落的 print()
 extension Logger {
     nonisolated static let view = Logger(subsystem: "com.tau.SimPleview", category: "View")
 }
@@ -26,9 +22,7 @@ enum AppLanguage: String, CaseIterable {
     }
 }
 
-/// [教程注释：内存运行模式]
-/// 性能模式：保留庞大的图形缓存池，追求极限顺滑。
-/// 节约模式：积极销毁未使用资源，维持低内存占用基准线。
+/// 内存偏好同时决定渲染质量和后台缓存行为。
 enum MemoryMode: String, CaseIterable {
     case performance, saving
     
@@ -39,26 +33,16 @@ enum MemoryMode: String, CaseIterable {
         }
     }
     
-    // [专家级架构重构：状态防死锁机制]
-    // 之前版本为了“性能”在这里引入了 `os_unfair_lock` / `NSLock` 来维护一个静态缓存。
-    // 但当 UI (如 SettingsGeneralView) 通过 `@AppStorage` 修改模式时，系统会触发 KVO 和 Notification。
-    // 如果后台线程在同一微秒因为通知唤醒并试图获取锁，就会引发典型的“重入死锁 (Reentrancy Deadlock)”，导致界面彻底卡死闪退。
-    // 事实证明：Apple 的 `UserDefaults.standard` 底层 (CFPreferences) 已经用 C++ 实现了极致性能的共享内存映射，
-    // 读取一次仅需不到 1 微秒，并且绝对保证线程安全。因此直接透传读取，是既安全又极速的终极方案。
+    // 直接读取偏好，避免更新通知和后台读取共用一把锁。
     nonisolated static var current: MemoryMode {
         let raw = UserDefaults.standard.string(forKey: "memoryMode") ?? "saving"
         return MemoryMode(rawValue: raw) ?? .saving
     }
     
-    var policy: MemoryPolicy {
-        switch self {
-        case .performance: return PerformanceMemoryPolicy()
-        case .saving: return SavingMemoryPolicy()
-        }
-    }
-    
-    // [过期废弃] 未来尽量直接读取 current.policy，而不是判断 isPerformance
-    static var isPerformance: Bool { current == .performance }
+    var interpolationQuality: PDFInterpolationQuality { self == .performance ? .high : .none }
+    var pageShadowsEnabled: Bool { self == .performance }
+    var delaysNavigationJumps: Bool { self == .saving }
+    var suspendsPageCacheWhenIdle: Bool { self == .saving }
 }
 
 /// [教程注释：标注类型]
@@ -90,11 +74,4 @@ struct SearchMatch: Identifiable, Equatable {
     // [核心概念：自定义相等性]
     // 实现了 Equatable 协议的具体判定规则：只要两个结果的 UUID 相同，就认为是同一个结果。
     static func == (lhs: SearchMatch, rhs: SearchMatch) -> Bool { lhs.id == rhs.id }
-}
-
-/// [教程注释：拖拽与类型系统扩展]
-/// 为统一类型标识符 (Uniform Type Identifiers, UTType) 添加自定义类型。
-/// 这个扩展用于实现我们 App 内部的 PDF 页面拖拽重排功能，操作系统依靠这个标识符来识别我们在拖拽什么。
-extension UTType {
-    static var pdfPageIndex = UTType(exportedAs: "com.simpleview.pageindex")
 }

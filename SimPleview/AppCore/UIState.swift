@@ -34,29 +34,12 @@ class UIState: ObservableObject {
     // 视图通过 `.onChange(of: focusSearchTrigger)` 监听到变化后，配合 `@FocusState` 实现唤起键盘。
     @Published var focusSearchTrigger = UUID()
     
-    /// 控制是否显示 iPad 样式的手写工具栏面板 / 自定义工具栏
+    /// 控制标签分组浮窗。
     @Published var isShowingTabGroupsPopover = false
-    @Published var isShowingToolbarCustomizer = false
-    @Published var isShowingAnnotationEditor = false
 
-    
-    
     // MARK: - AI Chat State
     @Published var isAIChatPresented: Bool = false
     @Published var chatBoxHeight: CGFloat = 300
-    // MARK: - Tools Customization (工具栏自定义)
-    
-    // [核心概念：@AppStorage]
-    // 这是 UserDefaults 的 SwiftUI 完美绑定。
-    // 只要改变这个变量，它不仅会触发 UI 刷新，还会自动静默写入硬盘。下次打开 App 依然保持这个设定。
-    @AppStorage("showAnnotationGroup") var showAnnotationGroup = true
-    @AppStorage("showColorGroup") var showColorGroup = true
-    @AppStorage("showActionGroup") var showActionGroup = true
-    
-    // MARK: - Presentation State Cache (演示模式状态缓存)
-    /// 用于在进入幻灯片模式前，保存当前的侧边栏状态，以便退出演示时能够精确恢复用户之前的排版。
-    var savedColumnVisibility: NavigationSplitViewVisibility = .all
-    var savedShowRightSidebar: Bool = false
     
     // [逻辑流程：带动画的状态切换]
     /// 切换左侧边栏的显示/隐藏状态

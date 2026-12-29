@@ -101,9 +101,4 @@ extension AppState {
             NSWorkspace.shared.open(url)
         }
     }
-    
-    // 从最近打开的历史记录清理掉本文件
-    func removeFromOpenedRecent() {
-        documentManager.removeFromOpenedRecent(url: fileURL)
-    }
 }

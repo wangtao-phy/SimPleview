@@ -100,10 +100,6 @@ struct ContentView: View {
                 uiState.isSlideshowActive = false
             }
         }
-        .popover(isPresented: $uiState.isShowingAnnotationEditor) {
-            AnnotationEditorView(state: state, uiState: uiState)
-        }
-
         // [高级黑科技：窗口状态桥接]
         // WindowAccessor 是一段我们自己封装的原生视图，它可以神不知鬼不觉地爬到树的顶端，
         // 把底层的 NSWindow 拿出来赋给我们的 hostingWindow 变量。

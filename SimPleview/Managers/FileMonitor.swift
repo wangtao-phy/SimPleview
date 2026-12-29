@@ -14,6 +14,14 @@ class FileMonitor: NSObject {
     private var debounceWorkItem: DispatchWorkItem?
     private var restartWorkItem: DispatchWorkItem?
     private var isStopped = false
+    private var needsVersionCheck = false
+    var isSelfSaving = false {
+        didSet {
+            guard oldValue, !isSelfSaving, needsVersionCheck else { return }
+            needsVersionCheck = false
+            checkForChanges()
+        }
+    }
 
     init(url: URL) {
         self.url = url
@@ -132,16 +140,11 @@ class FileMonitor: NSObject {
         acknowledgedVersion = version
     }
 
-    var isSelfSaving = false
-
     func checkForChanges() {
         guard !isStopped else { return }
         if isSelfSaving {
-            // 保存抑制窗口期间的外部更新不能直接丢弃，稍后重新比较磁盘版本。
-            debounceWorkItem?.cancel()
-            let retry = DispatchWorkItem { [weak self] in self?.checkForChanges() }
-            debounceWorkItem = retry
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: retry)
+            // 保存确认面板会运行嵌套事件循环。等保存确认其写入版本后，再核对外部变动。
+            needsVersionCheck = true
             return
         }
         let version = getVersion()

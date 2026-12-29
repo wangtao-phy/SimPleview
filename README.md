@@ -14,16 +14,18 @@ SimPleview is a PDF reader and annotation app developed with AI-assisted program
 ## 功能 / Features
 
 - **PDF 阅读与标注**：页面缩略图、搜索、页面管理、高亮、下划线、删除线、文字笔记和手绘。
-- **标注保存**：普通标注写入 PDF，可在其他设备读取；可切换全部标注的显示与隐藏。
-- **AI 对话**：支持多个兼容 Chat Completions 的 API，分别配置密钥和模型 ID。回答按句显示，可暂停；使用视觉模型时可主动读取当前页或整份 PDF。iPad 功能见 [iPad 版说明](iPad/README.md)。
-- **macOS**：另有签名管理、阅读记录、内部链接悬停预览、独立对比窗口、标签分组和在 Finder 中显示文件。闲置后台窗口会暂停后台渲染，保留文档和已生成的缩略图；内存压力较高时缩减缓存。
-- **iPadOS**：使用 PencilKit 手写，可创建空白、横线、方格、点阵及米黄色护眼笔记本，用文件夹整理。支持 Apple Pencil，也可启用手指书写。未移植 Mac 的签名库和 Finder 操作。
+- **标注保存**：标注写入 PDF，可在其他设备读取。可以一键显示或隐藏标注，手绘采用矢量笔迹。
+- **macOS**：支持表单填写、可移动的文本框、内部链接预览、签名、阅读记录、对比查看和标签分组。「帮助」菜单可打开使用帮助，「SimPleview」菜单可手动检查更新。
+- **macOS 放映**：单击工具栏按钮开始放映。按住 `⌥` 单击，或在「显示 → 放映指示器」选亮点、十字准心或教鞭。放映中按 `P` 显示或隐藏指示器。
+- **AI 对话（macOS）**：支持多个兼容 Chat Completions 的 API，分别配置密钥和模型 ID。回答按句显示，可暂停；使用视觉模型时可主动读取当前页或整份 PDF。
+- **iPadOS**：用 PencilKit 手写，可新建不同纸样的 PDF 笔记本，用文件夹整理。书架按 iCloud 与本机、WebDAV 和已导入分类。可以直接打开本机或 iCloud Drive 的 PDF，也可以搜索 WebDAV 文件名、标注并按服务器权限写回。[iPadOS 使用说明](iPad/README.md)。
 
 - **PDF reading and annotation**: Thumbnails, search, page management, highlights, underlines, strikeouts, text notes, and handwriting.
-- **Annotation storage**: Standard annotations are saved in the PDF for use on other devices. Annotations can be shown or hidden together.
-- **AI chat**: Multiple Chat Completions-compatible APIs with separate keys and model IDs, sentence-by-sentence display, and pause. Page images are sent to a vision model when the user requests current-page or whole-document reading.
-- **macOS**: Signature management, reading records, internal-link previews, comparison windows, tab groups, and Reveal in Finder. Idle background windows pause background rendering while keeping the document and generated thumbnails. Caches shrink under memory pressure.
-- **iPadOS**: PencilKit handwriting, blank/lined/grid/dotted and cream-paper notebooks, and folder organization. Supports Apple Pencil and optional finger drawing. The Mac signature library and Finder actions are not included.
+- **Annotation storage**: Annotations are saved in the PDF for use on other devices. You can show or hide annotations together. Handwriting is stored as vector ink.
+- **macOS**: Fill forms, move text boxes, preview internal links, manage signatures and reading records, compare PDFs, and group tabs. Open the user guide from Help, and manually check for updates from the SimPleview menu.
+- **macOS slideshow**: Click the toolbar button to present. Option-click it or choose View → Slideshow Pointer to select a dot, crosshair, or baton. Press `P` to show or hide the pointer during the slideshow.
+- **AI chat (macOS)**: Multiple Chat Completions-compatible APIs with separate keys and model IDs, sentence-by-sentence display, and pause. Page images are sent to a vision model when the user requests current-page or whole-document reading.
+- **iPadOS**: Write with PencilKit and organize PDF notebooks with different paper templates. The library separates iCloud and local files, WebDAV files, and imports. Open local and iCloud Drive PDFs in place, or search WebDAV by filename and save annotations back when the server allows it. [iPadOS guide](iPad/README.md).
 
 ## 安装 / Installation
 
@@ -35,9 +37,13 @@ SimPleview is a PDF reader and annotation app developed with AI-assisted program
 
 Download the macOS DMG from [Releases](https://github.com/wangtao-phy/SimPleview/releases) and drag `SimPleview.app` into Applications. If macOS cannot verify the developer, check the download source and follow the prompt in System Settings → Privacy & Security. To build from source, open the root `SimPleview.xcodeproj`, select the `SimPleview` scheme and `My Mac`, then press `⌘R`. Use Product → Archive for an archive build.
 
+此处的功能说明对应 `main` 分支源码。DMG 的功能以相应版本的发布说明为准。
+
+The features listed here describe the source on `main`. For DMG builds, see the notes for the corresponding release.
+
 ### iPadOS
 
-以下是通过 Xcode 从源码安装到自己 iPad 的方法。需要一台能运行 Xcode 的 Mac、iPad 和 Apple 账户；macOS 的 DMG 不能安装到 iPad。工程已用 Xcode 27 Beta 编译验证，所用 Xcode 还需支持 iPad 上的系统版本。
+在 iPad 上从源码安装需要一台能运行 Xcode 的 Mac、iPad 和 Apple 账户。请使用支持 iPad 所运行系统版本的 Xcode。
 
 1. 下载完整仓库（GitHub 页面选择 `Code → Download ZIP` 后解压，或使用 `git clone`）。
 2. 用 Xcode 打开 `iPad/SimPleviewPad.xcodeproj`，不要打开根目录的 Mac 工程。
@@ -49,7 +55,7 @@ Download the macOS DMG from [Releases](https://github.com/wangtao-phy/SimPleview
 
 免费 `Personal Team` 可用于个人设备测试，但描述文件会在签发 7 天后到期，需要重新连接 Xcode 编译安装。更新时使用原来的团队和 Bundle Identifier，不要先删除应用；应用内的笔记应另有备份。参见 [Apple 账户与签名限制](https://developer.apple.com/help/account/basics/about-your-developer-account)。
 
-To install the iPadOS version from source, you need a Mac with Xcode, an iPad, and an Apple Account. The macOS DMG cannot be installed on an iPad. The project has been built with Xcode 27 Beta; Xcode must also support the OS version on your device.
+To install the iPadOS version from source, you need a Mac with Xcode, an iPad, and an Apple Account. Use a version of Xcode that supports the OS on your device.
 
 1. Download and extract the whole repository, or clone it with Git.
 2. Open `iPad/SimPleviewPad.xcodeproj` in Xcode.
@@ -59,7 +65,7 @@ To install the iPadOS version from source, you need a Mac with Xcode, an iPad, a
 
 Personal Team provisioning expires after 7 days and requires rebuilding and reinstalling through Xcode. Keep the same team and bundle ID for updates, avoid deleting the app first, and keep a separate copy of your notebooks. See the Apple links above for Developer Mode and provisioning details.
 
-## AI 配置 / AI setup
+## macOS AI 配置 / macOS AI setup
 
 在“设置 → AI”中添加兼容 Chat Completions 的 API，填写 Base URL（不含 `/chat/completions`）、密钥及服务商提供的精确模型 ID。多个 API 可分别配置，再从模型菜单切换。只有支持图片输入的模型才勾选视觉能力；主动读取 PDF 时，页面图像会发送到所选 API。普通对话每问一次发起一次请求，整份 PDF 读取会分批请求。
 

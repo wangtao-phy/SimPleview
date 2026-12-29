@@ -87,7 +87,7 @@ extension AppState {
     func handleAnnotationSelection(_ annotation: PDFAnnotation) {
         annotationJumpTask?.cancel()
         
-        if !MemoryMode.current.policy.delaysNavigationJumps {
+        if !MemoryMode.current.delaysNavigationJumps {
             // 即时跳转
             executeAnnotationJump(annotation)
         } else {
@@ -184,10 +184,5 @@ extension AppState {
             if case .rotatePages(let indices, _) = action, let doc = pdfView.document { refreshPageGeometry(in: doc, at: indices) }
             isDirty = true
         }
-    }
-    
-    func stopHistoryTimer() {
-        historyTimerTask?.cancel()
-        historyTimerTask = nil
     }
 }

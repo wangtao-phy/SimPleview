@@ -243,7 +243,7 @@ final class ThumbnailManager: ObservableObject {
         scheduleNextSnapshot()
     }
 
-    func cancelThumbnail(for index: Int) {
+    private func cancelThumbnail(for index: Int) {
         pendingSnapshots[index] = nil
         operations.removeValue(forKey: index)?.operation.cancel()
         generatingIndices.remove(index)

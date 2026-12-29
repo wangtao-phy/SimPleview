@@ -176,12 +176,6 @@ final class EventManager: ObservableObject {
         }
     }
     
-    /// 一键请求两项权限
-    func requestAllAccess() async {
-        _ = await requestReminderAccess()
-        _ = await requestCalendarAccess()
-    }
-    
     // MARK: - 数据拉取 (Fetch Operators)
     
     /// 全量刷新数据

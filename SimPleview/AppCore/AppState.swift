@@ -274,11 +274,7 @@ final class AppState: NSObject, ObservableObject, PDFViewDelegate {
     var eventMonitor: Any? // 存 macOS 的原生事件监听器指针
     var activeSlideshowPointer: SlideshowPointerStyle = .off
     weak var slideshowPointerView: SlideshowPointerView?
-    var savedDisplayMode: PDFDisplayMode = .singlePageContinuous
-    var savedBackgroundColor: PlatformColor = .clear
-#if os(macOS)
-    var savedTabbingMode: NSWindow.TabbingMode = .automatic
-#endif
+    var slideshowLayout: SlideshowLayout?
     // 静态全局变量池
     static var hasAttemptedRestore = false
     private(set) static var allInstances: [WeakAppState] = []
@@ -291,7 +287,6 @@ final class AppState: NSObject, ObservableObject, PDFViewDelegate {
     static func removeInstance(_ instance: AppState) {
         allInstances.removeAll { $0.value === instance || $0.value == nil }
     }
-    static var pendingRestoreURLs: [URL] = []
     static var isAppExiting = false
     
     var thumbnailUpdateSubject: PassthroughSubject<(Int, PlatformImage), Never> { thumbnailManager.thumbnailUpdateSubject }
@@ -325,6 +320,7 @@ final class AppState: NSObject, ObservableObject, PDFViewDelegate {
         guard !isClosed else { return }
         isClosed = true
         stopSlideshowControls()
+        slideshowLayout = nil
         filePanel?.cancel(nil)
         filePanel = nil
         autosaveTask?.cancel()
@@ -406,11 +402,6 @@ final class AppState: NSObject, ObservableObject, PDFViewDelegate {
             self?.pdfView.document.map(ObjectIdentifier.init) == documentID
         }
 }
-    
-    // 取消缩略图生成任务
-    func cancelThumbnailGeneration(for index: Int) {
-        thumbnailManager.cancelThumbnail(for: index)
-    }
     
     // [新功能：独立对比窗口]
     // 弹出一个只有 PDFView、没有任何其他 UI 和侧边栏的纯净窗口，

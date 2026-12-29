@@ -93,9 +93,9 @@ import PDFKit
         let storage = session.storage
         // 一次最多两张，最长边 1536；不缓存整本文档的动画图像。
         previewTask = Task(priority: .utility) { [weak self] in
-            guard let images = try? await storage.images(snapshot, pages: missing, maximumDimension: 1536),
+            guard let images = try? await storage.pageImages(snapshot, pages: missing, maximumDimension: 1536),
                   !Task.isCancelled, let self, self.previewGeneration == generation else { return }
-            for image in images { self.previews[image.pageNumber-1] = UIImage(data: image.jpeg) }
+            for (index, data) in images { self.previews[index] = UIImage(data: data) }
             guard !self.turning, let book = self.book, let face = book.viewControllers?.first else { return }
             // 初次询问相邻页时预览可能尚未完成。重新提交当前面，令系统刷新
             // 边缘翻页的可用方向；不新建 PDFView，也不跳动当前阅读位置。

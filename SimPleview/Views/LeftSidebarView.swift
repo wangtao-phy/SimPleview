@@ -94,7 +94,7 @@ struct ThumbnailListView: View {
         } else {
             state.shiftSelectionAnchor = newIndex
             state.selectedIndices = [newIndex]
-            if !MemoryMode.current.policy.delaysNavigationJumps {
+            if !MemoryMode.current.delaysNavigationJumps {
                 state.goToPage(newIndex)
             } else {
                 state.liveState.currentPageIndex = newIndex
