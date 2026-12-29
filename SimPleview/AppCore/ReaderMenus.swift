@@ -68,14 +68,6 @@ extension ReaderCommandRouter {
         _ = menu("Reading Tools", aliases: ["Reading Tools", "阅读工具"], sections: [
             [.windowManagement, .pomodoro, .eyeCare, .todo], [.toggleAIChat, .openInBrowser, .history, .authors]
         ])
-        if let appMenu = main.items.first?.submenu,
-           !appMenu.items.contains(where: { $0.identifier?.rawValue == "simpleview.standard.Check for Updates..." }) {
-            let item = NSMenuItem(title: L.s("Check for Updates...", currentLanguage), action: #selector(checkUpdates(_:)), keyEquivalent: "")
-            item.target = self
-            item.identifier = NSUserInterfaceItemIdentifier("simpleview.standard.Check for Updates...")
-            let position = appMenu.items.firstIndex { $0.keyEquivalent == "," }.map { $0 + 1 } ?? 1
-            appMenu.insertItem(item, at: min(position, appMenu.numberOfItems))
-        }
         refreshMenus()
     }
 }

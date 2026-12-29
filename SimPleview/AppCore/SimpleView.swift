@@ -5,6 +5,7 @@ import AppKit
 
 /// 主应用生命周期与设置场景；阅读窗口由 AppDelegate 管理，预览子进程不经过这里。
 struct SimpleViewApp: App {
+    @AppStorage("appLanguage") private var language: AppLanguage = .zh
     
     #if os(macOS)
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -27,6 +28,15 @@ struct SimpleViewApp: App {
         }
         .defaultSize(width: 720, height: 780)
         .windowResizability(.contentMinSize)
+        .commands {
+            // 全局命令声明在系统菜单组中，设置和“关于”切换时由 SwiftUI 一并创建。
+            CommandGroup(after: .appSettings) {
+                Button(L.s("Check for Updates...", language)) { UpdateManager.shared.checkForUpdates(manual: true) }
+            }
+            CommandGroup(replacing: .help) {
+                Button(L.s("SimPleview Help", language)) { ReaderHelpWindow.shared.open(language: language) }
+            }
+        }
     }
 }
 
