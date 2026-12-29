@@ -56,7 +56,12 @@ struct NotebookReaderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 仅正文延伸到屏幕边缘；悬浮控件保留安全区，不占用 PDF 的布局高度。
         // 不给正文添加点击手势，避免与 PencilKit、选字及文内链接争夺触摸。
-        .overlay(alignment: .top) { navigationControls.padding(8) }
+        .overlay(alignment: .top) {
+            ViewThatFits(in: .horizontal) {
+                navigationControls(expanded: true).padding(8)
+                navigationControls(expanded: false).padding(8)
+            }
+        }
         .overlay(alignment: .leading) {
             if let message = session.readOnlyMessage {
                 Button("兼容阅读 · 只读") {
@@ -116,7 +121,7 @@ struct NotebookReaderView: View {
             export = nil
         }
     }
-    private var navigationControls: some View {
+    private func navigationControls(expanded: Bool) -> some View {
         HStack(alignment: .top) {
             Button(session.webDAV == nil ? "书架" : "返回 WebDAV", systemImage: "chevron.backward") {
                 perform(.close)
@@ -129,28 +134,37 @@ struct NotebookReaderView: View {
                 Button("页面", systemImage: "square.grid.2x2") { pages = true }
                 Button("搜索", systemImage: "magnifyingglass") { searching = true }
                 Menu {
-                    Text(session.url.deletingPathExtension().lastPathComponent)
                     Picker("翻页效果", selection: $session.pageTurning) {
                         ForEach(PageTurning.allCases) { Text($0.title).tag($0) }
-                    }.disabled(session.isUsingTool || session.isReadOnly)
+                    }.disabled(session.isUsingTool || session.adjustingInk || session.isReadOnly)
+                } label: {
+                    Label("翻页效果", systemImage: session.pageTurning == .curl ? "book" : "arrow.up.and.down")
+                }
+                Button {
+                    perform(.save)
+                } label: {
+                    Label("保存", systemImage: session.isSaving ? "arrow.trianglehead.2.clockwise"
+                          : session.dirty ? "square.and.arrow.down" : "checkmark.circle")
+                }
+                .disabled(session.document == nil || session.isSaving || session.isReadOnly)
+                .accessibilityValue(saveStatus)
+                .help(session.webDAV == nil ? "将修改写入文件" : "将修改写回 WebDAV 上的原 PDF")
+                if expanded {
+                    Menu { exportOptions } label: { Label("导出", systemImage: "square.and.arrow.up") }
+                        .disabled(preparing || session.document == nil)
+                }
+                Menu {
+                    Text(session.title)
                     Picker("新页纸张", selection: $session.paper) { ForEach(NotebookPaper.allCases) { Text($0.rawValue).tag($0) } }.disabled(session.isReadOnly)
                     Button("添加页面", systemImage: "doc.badge.plus") { session.insertPage() }.disabled(session.isReadOnly)
                     Button("复制当前页", systemImage: "plus.square.on.square") { session.duplicatePage() }.disabled(session.isReadOnly)
                     Button("删除当前页", systemImage: "trash", role: .destructive) { deletePage = true }.disabled(session.isReadOnly || (session.document?.pageCount ?? 0) < 2)
-                    Divider()
-                    Button {
-                        perform(.save)
-                    } label: {
-                        Label("保存", systemImage: session.isSaving ? "arrow.trianglehead.2.clockwise"
-                              : session.dirty ? "square.and.arrow.down" : "checkmark.circle")
-                    }
-                    .disabled(session.document == nil || session.isSaving || session.isReadOnly)
-                    .accessibilityValue(saveStatus)
-                    .help(session.webDAV == nil ? "表示已写入文件，不代表云端已同步。" : "将修改写回 WebDAV 上的原 PDF")
-                    Button("导出可编辑 PDF") { prepareExport(flattened: false) }
-                    Button("导出通用矢量 PDF") { prepareExport(flattened: true) }
                     Toggle("允许手指书写", isOn: $session.fingerDrawing).disabled(session.isReadOnly)
-                } label: { Label("更多", systemImage: "ellipsis.circle") }.disabled(preparing)
+                    if !expanded {
+                        Divider()
+                        exportOptions.disabled(preparing || session.document == nil)
+                    }
+                } label: { Label("更多", systemImage: "ellipsis.circle") }
             }
             .modifier(ReaderFloatingControls())
         }
@@ -180,6 +194,13 @@ struct NotebookReaderView: View {
         }
     }
 
+    private var exportOptions: some View {
+        Group {
+            Button("导出可编辑 PDF") { prepareExport(flattened: false) }
+            Button("导出通用矢量 PDF") { prepareExport(flattened: true) }
+        }
+    }
+
     private var annotationControls: some View {
         VStack(spacing: 0) {
             Button(session.writing ? "阅读" : "书写", systemImage: session.writing ? "hand.draw" : "pencil.tip") {
@@ -187,6 +208,7 @@ struct NotebookReaderView: View {
                 session.writing.toggle()
                 if session.writing { session.annotationsVisible = true }
             }
+            .disabled(session.document == nil)
             Button("撤销", systemImage: "arrow.uturn.backward") { session.undo() }
                 .disabled(!session.canUndo || session.isUsingTool)
                 .keyboardShortcut("z", modifiers: .command)

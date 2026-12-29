@@ -7,6 +7,7 @@ actor WebDAVIndex {
     private let file: URL
     private var database: Database?
     private var discarded = false
+    private var refreshes: [String: Task<WebDAVClient.SearchResults, Error>] = [:]
 
     init(id: UUID, cacheDirectory: URL = .cachesDirectory) {
         file = cacheDirectory.appending(path: "WebDAV", directoryHint: .isDirectory)
@@ -15,8 +16,23 @@ actor WebDAVIndex {
 
     func discard() {
         discarded = true
+        for refresh in refreshes.values { refresh.cancel() }
+        refreshes.removeAll()
         database = nil
         try? FileManager.default.removeItem(at: file)
+    }
+
+    /// 搜索词只用于查询 SQLite；同一目录正在核对时，后续搜索继续等待同一任务。
+    func refresh(using client: WebDAVClient, under directory: URL, force: Bool) async throws -> WebDAVClient.SearchResults {
+        try Task.checkCancellation()
+        guard !discarded else { throw CancellationError() }
+        let key = try WebDAVPath.directoryKey(directory)
+        if let refresh = refreshes[key] { return try await refresh.value }
+        if !force, try isFresh(directory) { return .init() }
+        let refresh = Task { try await client.refreshIndex(under: directory, index: self, force: force) }
+        refreshes[key] = refresh
+        defer { refreshes[key] = nil }
+        return try await refresh.value
     }
 
     func isFresh(_ directory: URL) throws -> Bool {
@@ -51,6 +67,32 @@ actor WebDAVIndex {
         // 此目录已经校验，但磁盘中的子目录条目不携带实时令牌。
         if token != nil { try db.run("UPDATE folders SET checked = ? WHERE url = ?", [Self.now, key]) }
         return try entries(in: key, db: db)
+    }
+
+    /// 仅用完整目录快照的令牌作为增量起点。
+    func syncBaseline(_ directory: URL) throws -> (token: String, entries: [WebDAVEntry])? {
+        let db = try connection()
+        let key = try WebDAVPath.directoryKey(directory)
+        guard let token = try syncToken(at: key, db: db) else { return nil }
+        return (token, try entries(in: key, db: db))
+    }
+
+    func recordDelta(_ listing: WebDAVClient.DirectoryListing, at directory: URL, after token: String) throws -> Bool {
+        try Task.checkCancellation()
+        let db = try connection()
+        let key = try WebDAVPath.directoryKey(directory)
+        // 浏览目录可能已经取得较新的快照，不能用旧令牌的更新覆盖它。
+        guard try syncToken(at: key, db: db) == token else { return false }
+        try record(listing, at: directory)
+        return true
+    }
+
+    private func syncToken(at key: String, db: Database) throws -> String? {
+        var token: String?
+        try db.run("SELECT token FROM folders WHERE url = ? AND checked > 0", [key]) {
+            token = Database.text($0, 0)
+        }
+        return token
     }
 
     func search(_ text: String, under directory: URL) throws -> WebDAVClient.SearchResults {

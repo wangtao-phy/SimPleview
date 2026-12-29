@@ -112,38 +112,109 @@ struct WebDAVClient: Sendable {
                 syncToken = item.syncToken
                 continue
             }
-            let title = item.name?.trimmingCharacters(in: .whitespacesAndNewlines)
-            // 有些服务器省略 resourcetype，但集合地址仍带尾部斜线。
-            let isDirectory = item.isDirectory ?? url.hasDirectoryPath
-            let mediaType = item.contentType?.split(separator: ";", maxSplits: 1).first?
-                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard isDirectory || url.pathExtension.lowercased() == "pdf"
-                || title?.lowercased().hasSuffix(".pdf") == true || mediaType == "application/pdf" else { continue }
-            let resource = isDirectory ? WebDAVPath.directory(url) : url
-            entries[resource] = WebDAVEntry(url: resource,
-                title: title.flatMap { $0.isEmpty ? nil : $0 } ?? url.lastPathComponent,
-                isDirectory: isDirectory, syncToken: isDirectory ? item.syncToken : nil)
+            if let entry = Self.entry(for: item, at: url) { entries[entry.url] = entry }
         }
-        let sorted = entries.values.sorted {
+        return DirectoryListing(entries: Self.sorted(entries.values), hasUnavailableChildren: hasUnavailableChildren, syncToken: syncToken)
+    }
+
+    private static func entry(for item: WebDAVListing.Item, at url: URL) -> WebDAVEntry? {
+        let title = item.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 有些服务器省略 resourcetype，但集合地址仍带尾部斜线。
+        let isDirectory = item.isDirectory ?? url.hasDirectoryPath
+        let mediaType = item.contentType?.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isDirectory || url.pathExtension.lowercased() == "pdf"
+            || title?.lowercased().hasSuffix(".pdf") == true || mediaType == "application/pdf" else { return nil }
+        return WebDAVEntry(url: isDirectory ? WebDAVPath.directory(url) : url,
+                           title: title.flatMap { $0.isEmpty ? nil : $0 } ?? url.lastPathComponent,
+                           isDirectory: isDirectory, syncToken: isDirectory ? item.syncToken : nil)
+    }
+
+    private static func sorted(_ entries: some Sequence<WebDAVEntry>) -> [WebDAVEntry] {
+        entries.sorted {
             if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
             return $0.title.localizedStandardCompare($1.title) == .orderedAscending
         }
-        return DirectoryListing(entries: sorted, hasUnavailableChildren: hasUnavailableChildren, syncToken: syncToken)
     }
 
-    /// 缓存新鲜时只查本机。更新索引时按目录验证，保留部分遍历已提交的成果。
+    /// RFC 6578 的一级 REPORT 只传直接子项的差量。不完整的报告由调用方
+    /// 回到当前目录的 PROPFIND，保证索引不会因缺少某个响应而丢文件。
+    private func fetchDelta(_ directory: URL, baseline: (token: String, entries: [WebDAVEntry])) async throws -> DirectoryListing {
+        guard let parent = WebDAVPath.components(of: directory) else { throw WebDAVFailure.location }
+        let token = baseline.token.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+        var request = try makeRequest("REPORT", for: directory)
+        request.setValue("0", forHTTPHeaderField: "Depth")
+        request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("""
+        <D:sync-collection xmlns:D="DAV:"><D:sync-token>\(token)</D:sync-token><D:sync-level>1</D:sync-level>
+        <D:prop><D:resourcetype/><D:displayname/><D:getcontenttype/><D:sync-token/></D:prop></D:sync-collection>
+        """.utf8)
+        let (data, _) = try await download(request, limit: 16 * 1024 * 1024, status: 207)
+        let report = try WebDAVListing.parseResponse(data)
+        guard let nextToken = report.syncToken, !report.hasIncompleteItems else { throw WebDAVFailure.response }
+        var entries: [String: WebDAVEntry] = [:]
+        for entry in baseline.entries { entries[try WebDAVPath.directoryKey(entry.url)] = entry }
+        for item in report.items {
+            guard let url = URL(string: item.href, relativeTo: directory)?.absoluteURL,
+                  let path = WebDAVPath.components(of: url), WebDAVPath.sameHost(url, directory),
+                  path.starts(with: parent), path.count == parent.count + 1 else { throw WebDAVFailure.response }
+            let key = try WebDAVPath.directoryKey(url)
+            if item.status == 404 {
+                entries[key] = nil
+            } else {
+                guard item.hasProperties, item.status.map({ (200..<300).contains($0) }) ?? true else {
+                    throw WebDAVFailure.response
+                }
+                entries[key] = Self.entry(for: item, at: url)
+            }
+        }
+        return DirectoryListing(entries: Self.sorted(entries.values), hasUnavailableChildren: false, syncToken: nextToken)
+    }
+
+    private func updateDirectory(_ directory: URL, index: WebDAVIndex?) async throws -> (DirectoryListing, Bool) {
+        if let index, let baseline = try? await index.syncBaseline(directory) {
+            do {
+                let delta = try await fetchDelta(directory, baseline: baseline)
+                if try await index.recordDelta(delta, at: directory, after: baseline.token) { return (delta, true) }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch WebDAVFailure.login {
+                throw WebDAVFailure.login
+            } catch WebDAVFailure.connection {
+                throw WebDAVFailure.connection
+            } catch {
+                // 服务商可能只提供目录令牌或已回收旧令牌。仅重新列出这个目录。
+            }
+        }
+        let listing = try await fetchDirectory(directory)
+        let indexed = if let index { (try? await index.record(listing, at: directory)) != nil } else { false }
+        return (listing, indexed)
+    }
+
     func search(_ text: String, under directory: URL, index: WebDAVIndex? = nil, force: Bool = false,
                 onProgress: @MainActor @Sendable (SearchResults) -> Void) async throws -> SearchResults {
         let terms = text.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !terms.isEmpty else { return SearchResults() }
         let directory = WebDAVPath.directory(directory)
-        let cached = try? await index?.search(text, under: directory)
-        if !force, let index, let cached, !cached.entries.isEmpty,
-           (try? await index.isFresh(directory)) == true { return cached }
-        // 本机索引没有命中时，直接核对远端。目录快照可能早于服务器上的新增文件。
-        let verifyMiss = cached?.entries.isEmpty == true
-        try? await index?.markStale(directory)
+        if let index, let cached = try? await index.search(text, under: directory) {
+            if !force, (try? await index.isFresh(directory)) == true { return cached }
+            let progress = try await index.refresh(using: self, under: directory, force: force)
+            var result = try await index.search(text, under: directory)
+            result.scannedFolders = progress.scannedFolders
+            result.unreadableFolders = progress.unreadableFolders
+            return result
+        }
+        return try await scan(under: directory, terms: terms, index: nil, force: force, onProgress: onProgress)
+    }
 
+    func refreshIndex(under directory: URL, index: WebDAVIndex, force: Bool) async throws -> SearchResults {
+        try await index.markStale(directory)
+        return try await scan(under: directory, terms: [], index: index, force: force) { _ in }
+    }
+
+    private func scan(under directory: URL, terms: [String], index: WebDAVIndex?, force: Bool,
+                      onProgress: @MainActor @Sendable (SearchResults) -> Void) async throws -> SearchResults {
         typealias PendingFolder = (url: URL, token: String?)
         typealias Scan = (url: URL, listing: Result<DirectoryListing, Error>, indexed: Bool)
         return try await withThrowingTaskGroup(of: Scan.self) { group in
@@ -159,15 +230,12 @@ struct WebDAVClient: Sendable {
                     cursor += 1
                     inFlight += 1
                     group.addTask {
-                        if let index, let cached = try? await index.directory(folder.url,
-                                                                              token: verifyMiss ? nil : folder.token,
-                                                                              force: force || verifyMiss) {
+                        if let index, let cached = try? await index.directory(folder.url, token: folder.token, force: force) {
                             let listing = DirectoryListing(entries: cached, hasUnavailableChildren: false, syncToken: nil)
                             return (folder.url, .success(listing), true)
                         }
                         do {
-                            let listing = try await fetchDirectory(folder.url)
-                            let indexed = if let index { (try? await index.record(listing, at: folder.url)) != nil } else { false }
+                            let (listing, indexed) = try await updateDirectory(folder.url, index: index)
                             return (folder.url, .success(listing), indexed)
                         } catch { return (folder.url, .failure(error), false) }
                     }
@@ -184,16 +252,13 @@ struct WebDAVClient: Sendable {
                     for entry in folder.entries {
                         if entry.isDirectory {
                             if visited.insert(entry.url).inserted { queue.append((entry.url, entry.syncToken)) }
-                        } else if !result.reachedResultLimit,
+                        } else if !terms.isEmpty, !result.reachedResultLimit,
                                   terms.allSatisfy(entry.title.localizedStandardContains)
                                     || terms.allSatisfy(entry.url.lastPathComponent.localizedStandardContains) {
                             if result.entries.count == 200 {
                                 result.reachedResultLimit = true
-                                if index == nil {
-                                    group.cancelAll()
-                                    return result
-                                }
-                                continue
+                                group.cancelAll()
+                                return result
                             }
                             result.entries.append(entry)
                         }
@@ -209,22 +274,14 @@ struct WebDAVClient: Sendable {
                     if result.scannedFolders == 1 { throw error }
                     result.unreadableFolders += 1
                 }
-                if result.scannedFolders == 1 || result.entries.count != previousCount
-                    || result.scannedFolders.isMultiple(of: 16) {
+                if index == nil, (result.scannedFolders == 1 || result.entries.count != previousCount
+                    || result.scannedFolders.isMultiple(of: 16)) {
                     await onProgress(result)
                 }
             }
             if let index {
-                if indexedAll, result.unreadableFolders == 0 { try? await index.markFresh(directory) }
-                if let cached = try? await index.search(text, under: directory) {
-                    // 已知文件按路径归入上级搜索范围，即使服务器的目录列表缺少对应父子关系。
-                    var shown = Set(result.entries.map(\.url))
-                    for entry in cached.entries where shown.insert(entry.url).inserted {
-                        if result.entries.count == 200 { result.reachedResultLimit = true; break }
-                        result.entries.append(entry)
-                    }
-                    result.reachedResultLimit = result.reachedResultLimit || cached.reachedResultLimit
-                }
+                if indexedAll, result.unreadableFolders == 0 { try await index.markFresh(directory) }
+                else if result.unreadableFolders == 0 { throw CocoaError(.fileWriteUnknown) }
             }
             return result
         }

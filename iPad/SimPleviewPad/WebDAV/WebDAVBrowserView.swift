@@ -255,8 +255,7 @@ private struct WebDAVFolderView: View {
     private func load(_ request: Query) async {
         guard !Task.isCancelled, query == request else { return }
         // 返回搜索结果时保留现有列表。输入新关键词或下拉刷新会生成新请求。
-        if !request.text.isEmpty, snapshot?.query == request, snapshot?.loading == false,
-           snapshot?.result.entries.isEmpty == false { return }
+        if !request.text.isEmpty, snapshot?.query == request, snapshot?.loading == false { return }
         snapshot = Snapshot(query: request)
         let force = request.refreshID != finishedRefreshID
         var cached: WebDAVClient.SearchResults?
@@ -268,7 +267,7 @@ private struct WebDAVFolderView: View {
                 result = .init(entries: listing.entries, unreadableFolders: listing.hasUnavailableChildren ? 1 : 0)
             } else {
                 cached = try? await index?.search(request.text, under: directory)
-                let fresh = !force && cached?.entries.isEmpty == false
+                let fresh = !force && cached != nil
                     ? (try? await index?.isFresh(directory)) == true : false
                 guard !Task.isCancelled, query == request else { return }
                 if fresh, let cached {
@@ -278,18 +277,25 @@ private struct WebDAVFolderView: View {
                 if let cached, !cached.entries.isEmpty {
                     snapshot = Snapshot(query: request, result: cached, fromCache: true)
                 }
-                // 输入停顿后再访问服务器。SwiftUI 会取消已被新关键词替换的遍历。
+                // 输入停顿后才开始更新。关键词改变只取消这个结果视图，
+                // 同一目录已经开始的更新由索引接管。
                 try await Task.sleep(for: .milliseconds(350))
-                let initial = cached
+                let localUpdates = index.map { index in
+                    Task { @MainActor in
+                        while !Task.isCancelled {
+                            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                            guard let partial = try? await index.search(request.text, under: directory),
+                                  !Task.isCancelled, query == request else { return }
+                            if !partial.entries.isEmpty {
+                                snapshot = Snapshot(query: request, result: partial, fromCache: true)
+                            }
+                        }
+                    }
+                }
+                defer { localUpdates?.cancel() }
                 result = try await client.search(request.text, under: directory, index: index, force: force) { progress in
                     guard !Task.isCancelled, query == request else { return }
-                    if let initial, !initial.entries.isEmpty {
-                        var displayed = initial
-                        displayed.scannedFolders = progress.scannedFolders
-                        snapshot = Snapshot(query: request, result: displayed, fromCache: true)
-                    } else {
-                        snapshot = Snapshot(query: request, result: progress)
-                    }
+                    snapshot = Snapshot(query: request, result: progress)
                 }
             }
             guard !Task.isCancelled, query == request else { return }

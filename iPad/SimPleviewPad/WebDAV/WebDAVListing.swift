@@ -16,7 +16,15 @@ final class WebDAVListing: NSObject, XMLParserDelegate {
         var hasProperties = false
     }
 
+    struct Response {
+        let items: [Item]
+        let syncToken: String?
+        let hasIncompleteItems: Bool
+    }
+
     private var items: [Item] = []
+    private var syncToken: String?
+    private var hasIncompleteItems = false
     private var stack: [String] = []
     private var item = Item()
     private var properties = Item()
@@ -25,13 +33,18 @@ final class WebDAVListing: NSObject, XMLParserDelegate {
     private var isMultiStatus = false
 
     static func parse(_ data: Data) throws -> [Item] {
+        try parseResponse(data).items
+    }
+
+    static func parseResponse(_ data: Data) throws -> Response {
         let delegate = WebDAVListing()
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = true
         parser.shouldResolveExternalEntities = false
         guard parser.parse(), delegate.isMultiStatus else { throw WebDAVFailure.response }
-        return delegate.items
+        return Response(items: delegate.items, syncToken: delegate.syncToken,
+                        hasIncompleteItems: delegate.hasIncompleteItems)
     }
 
     func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?,
@@ -71,6 +84,9 @@ final class WebDAVListing: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?, qualifiedName: String?) {
         switch stack {
+        case ["multistatus", "sync-token"]:
+            let token = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !token.isEmpty { syncToken = token }
         case ["multistatus", "response", "href"]:
             item.href = text.trimmingCharacters(in: .whitespacesAndNewlines)
         case ["multistatus", "response", "propstat", "prop", "displayname"]:
@@ -95,6 +111,7 @@ final class WebDAVListing: NSObject, XMLParserDelegate {
             item.hasProperties = true
         case ["multistatus", "response"]:
             if !item.href.isEmpty, item.hasProperties || item.status != nil { items.append(item) }
+            else { hasIncompleteItems = true }
         default: break
         }
         stack.removeLast()
