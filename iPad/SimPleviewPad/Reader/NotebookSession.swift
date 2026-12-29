@@ -63,8 +63,9 @@ final class NotebookSession: ObservableObject {
     }
     private var undoEdits: [Edit] = []
     private var redoEdits: [Edit] = []
-    // 只保留有笔迹的页面。普通 PDF 不为每页创建空绘图，擦空后也释放对应条目。
-    private var drawings: [ObjectIdentifier: PKDrawing] = [:]
+    // 保留有笔迹的页面对象。PDFKit 可重新创建普通页面的包装对象，不能只存地址。
+    private var drawings: [PDFPage: PKDrawing] = [:]
+    private let emptyDrawing = PKDrawing()
     private enum Version {
         case local(PadFileVersion)
         case webDAV(WebDAVVersion)
@@ -73,6 +74,7 @@ final class NotebookSession: ObservableObject {
     private var recoveryRevision: Int?
     private var remoteWriteBlocked = false
     private var background: Data?
+    private var initialPreviewData: Data?
     private var debounce: Task<Void, Never>?
     private var saveTask: Task<Bool, Never>?
     private var hasScope = false
@@ -102,11 +104,8 @@ final class NotebookSession: ObservableObject {
             }
         }
         do {
-            // 图形服务异常只切换显示方式，不拒绝读取用户文件。检查有时间上限，
-            // 系统编译器卡住时也不会让旧笔记永久停在“正在打开”。
-            let nativeRendering = await NativeRenderingCheck.isAvailable()
-            try Task.checkCancellation()
-            guard !isClosed else { return }
+            // 文件读取和有时间上限的图形探测彼此独立，可同时开始。
+            async let nativeAvailable = NativeRenderingCheck.isAvailable()
             let data: Data, version: Version
             if let webDAV {
                 let remote = try await webDAV.client.read(webDAV.url)
@@ -119,47 +118,41 @@ final class NotebookSession: ObservableObject {
             }
             try Task.checkCancellation()
             guard !isClosed else { return }
-            guard let pdf = PDFDocument(data: data), !pdf.isLocked, pdf.pageCount > 0 else {
-                throw PadError.message("PDF 无法打开、没有页面或需要先解除密码保护。")
-            }
-            // 只移除本版本持有完整编辑数据的笔迹外观，交给画布显示；
-            // 其他软件的批注仍归 PDFKit 所有，不能删掉它们或重复绘制。
-            var loadedDrawings: [ObjectIdentifier: PKDrawing] = [:]
-            if nativeRendering {
-                for index in 0..<pdf.pageCount {
-                    try Task.checkCancellation()
-                    guard let page = pdf.page(at: index) else { continue }
-                    loadedDrawings[ObjectIdentifier(page)] = try VectorInk.takeEditableDrawing(from: page)
-                }
-            }
-            // 记住新建笔记本的纸张，重新打开后追加页面沿用相同底色。
-            if let keywords = pdf.documentAttributes?[PDFDocumentAttribute.keywordsAttribute] as? [String],
-               let savedPaper = NotebookPaper.allCases.first(where: { keywords.contains($0.keyword) }) {
+            let nativeRendering = await nativeAvailable
+            let prepared = try await storage.prepareForOpening(data, editable: nativeRendering)
+            try Task.checkCancellation()
+            guard !isClosed else { return }
+            if let savedPaper = prepared.paper {
                 paper = savedPaper
                 isNotebook = true
             }
-            drawings = loadedDrawings
-            if !nativeRendering {
-                // 只读模式保留原有 PDF 笔迹外观，不创建原生手写画布，也不拆掉
-                // 标注后再尝试重建。缓存和导出沿用原字节，打开不会写回文件。
-                softwareRenderer = SoftwarePageRenderer(data: data)
+            drawings = prepared.drawings
+            if drawings.isEmpty {
                 background = data
+            } else {
+                // 原文件自带笔迹外观，可供首次翻页预览。避免刚打开就为预览
+                // 重新序列化已拆出可编辑笔迹的整本 PDF。
+                initialPreviewData = data
             }
+            if !nativeRendering { softwareRenderer = SoftwarePageRenderer(data: data) }
             self.version = version
-            document = pdf
+            document = prepared.document
             error = nil
         } catch is CancellationError {
             if !isClosed { openingFailure = "打开已取消，请重试。" }
         } catch {
+            guard !isClosed else { return }
             openingFailure = error.localizedDescription
             self.error = error.localizedDescription
         }
     }
 
-    func drawing(for page: PDFPage) -> PKDrawing { drawings[ObjectIdentifier(page)] ?? PKDrawing() }
+    func drawing(for page: PDFPage) -> PKDrawing { drawings[page] ?? emptyDrawing }
     func update(_ drawing: PKDrawing, on page: PDFPage) {
-        guard !isReadOnly, page.document === document, self.drawing(for: page) != drawing else { return }
+        guard !isReadOnly, let document, page.document === document else { return }
         let previous = self.drawing(for: page)
+        // PencilKit 会为相同的空白生成不同的内部编辑状态。
+        guard !previous.strokes.isEmpty || !drawing.strokes.isEmpty, previous != drawing else { return }
         applyDrawing(drawing, on: page)
         // 历史快照含有 PencilKit 的旧编辑状态。直接赋回画布虽然会暂时清除
         // 笔迹，但切换模式后继续书写可能把已撤销的笔迹重新带回。
@@ -171,7 +164,7 @@ final class NotebookSession: ObservableObject {
     private func applyDrawing(_ drawing: PKDrawing, on page: PDFPage) {
         guard page.document === document else { return }
         // 先更新模型再刷新原生画布，delegate 的回调即使晚到也不会重复登记。
-        drawings[ObjectIdentifier(page)] = drawing.strokes.isEmpty ? nil : drawing
+        drawings[page] = drawing.strokes.isEmpty ? nil : drawing
         drawingDidChange?(page, drawing)
         changed()
     }
@@ -197,6 +190,7 @@ final class NotebookSession: ObservableObject {
     func changed(backgroundChanged: Bool = false) {
         guard !isReadOnly, !isClosed else { return }
         if backgroundChanged { background = nil }
+        initialPreviewData = nil
         revision += 1
         if !isUsingTool { scheduleSave() }
     }
@@ -211,16 +205,20 @@ final class NotebookSession: ObservableObject {
         }
     }
 
+    func previewSnapshot() throws -> PadSaveSnapshot {
+        if let initialPreviewData { return PadSaveSnapshot(background: initialPreviewData, drawings: [:]) }
+        return try snapshot()
+    }
+
     func snapshot() throws -> PadSaveSnapshot {
         guard let document else { throw PadError.message("文档尚未打开。") }
         if background == nil { background = document.dataRepresentation() }
         guard let background else { throw PadError.message("无法读取 PDF 页面数据。") }
         var byPage: [Int: PKDrawing] = [:]
-        if !drawings.isEmpty {
-            byPage.reserveCapacity(drawings.count)
-            for index in 0..<document.pageCount {
-                if let page = document.page(at: index) { byPage[index] = drawings[ObjectIdentifier(page)] }
-            }
+        byPage.reserveCapacity(drawings.count)
+        for (page, drawing) in drawings {
+            let index = document.index(for: page)
+            if (0..<document.pageCount).contains(index) { byPage[index] = drawing }
         }
         return PadSaveSnapshot(background: background, drawings: byPage)
     }
@@ -294,7 +292,8 @@ final class NotebookSession: ObservableObject {
             await Task.yield()
         }
         isClosed = true
-        if hasScope { url.stopAccessingSecurityScopedResource(); hasScope = false }
+        // 正在协调读取时由 open 的 defer 归还权限，避免过早撤销文件访问。
+        if !isOpening, hasScope { url.stopAccessingSecurityScopedResource(); hasScope = false }
         return true
     }
 
@@ -386,11 +385,11 @@ final class NotebookSession: ObservableObject {
         guard let document else { return }
         if present {
             // 恢复页面前先恢复笔迹，PDFKit 创建覆盖视图时便能读到完整内容。
-            drawings[ObjectIdentifier(page)] = drawing.strokes.isEmpty ? nil : drawing
+            drawings[page] = drawing.strokes.isEmpty ? nil : drawing
             document.insert(page, at: min(index, document.pageCount))
         } else if page.document === document {
             document.removePage(at: document.index(for: page))
-            drawings.removeValue(forKey: ObjectIdentifier(page))
+            drawings.removeValue(forKey: page)
         }
         changed(backgroundChanged: true); go(to: min(index, document.pageCount - 1))
     }

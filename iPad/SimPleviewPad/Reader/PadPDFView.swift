@@ -44,7 +44,8 @@ struct PadPDFView: UIViewControllerRepresentable {
         var scrollObservation: NSKeyValueObservation?
         private weak var scrollingView: UIScrollView?
         private var appendOnRelease = false
-        var visibility: Bool?
+        // 新打开的 PDF 默认显示标注，首次布局不用遍历整本文档。
+        private var visibility = true
         private var transformingInk = false
         private weak var selectedOverlay: PageInkOverlay?
         private lazy var inkPress: UILongPressGestureRecognizer = {
@@ -68,6 +69,7 @@ struct PadPDFView: UIViewControllerRepresentable {
             return gesture
         }()
         private var writingEnabled = false
+        private var applyingSessionDrawing = false
         private var selectedToolIdentifier: String?
         init(_ session: NotebookSession) {
             self.session = session
@@ -79,9 +81,8 @@ struct PadPDFView: UIViewControllerRepresentable {
         }
         func observe(_ view: PDFView) {
             session.drawingDidChange = { [weak self] page, drawing in
-                guard let canvas = self?.canvases[ObjectIdentifier(page)]?.1 else { return }
-                if canvas.drawing != drawing { canvas.drawing = drawing }
-                (canvas.superview as? PageInkOverlay)?.transformView.refreshSelection()
+                guard let self, let canvas = self.canvases[ObjectIdentifier(page)]?.1 else { return }
+                self.applySessionDrawing(drawing, to: canvas)
             }
             view.addGestureRecognizer(inkPress)
             view.addGestureRecognizer(dismissInk)
@@ -236,6 +237,16 @@ struct PadPDFView: UIViewControllerRepresentable {
         func updateLayouts() {
             for (_, canvas) in canvases.values { (canvas.superview as? PageInkOverlay)?.updateViewport() }
         }
+        private func applySessionDrawing(_ drawing: PKDrawing, to canvas: PKCanvasView) {
+            let current = canvas.drawing
+            guard !current.strokes.isEmpty || !drawing.strokes.isEmpty, current != drawing else { return }
+            // PencilKit 可在赋值时同步回调；恢复已有笔迹不属于一次编辑。
+            applyingSessionDrawing = true
+            defer { applyingSessionDrawing = false }
+            canvas.drawing = drawing
+            (canvas.superview as? PageInkOverlay)?.transformView.refreshSelection()
+        }
+
         func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
             let overlay = PageInkOverlay(pageSize: page.bounds(for: .cropBox).size)
             let canvas = overlay.canvas
@@ -243,7 +254,7 @@ struct PadPDFView: UIViewControllerRepresentable {
             canvas.backgroundColor = .clear
             canvas.isOpaque = false
             canvas.isScrollEnabled = false
-            canvas.drawing = session.drawing(for: page)
+            applySessionDrawing(session.drawing(for: page), to: canvas)
             canvas.delegate = self
             canvases[ObjectIdentifier(page)] = (page, canvas)
             overlay.transformView.onBegin = { [weak self, weak canvas] in
@@ -284,6 +295,7 @@ struct PadPDFView: UIViewControllerRepresentable {
             if let canvas = (overlayView as? PageInkOverlay)?.canvas,
                canvases[ObjectIdentifier(page)]?.1 !== canvas {
                 canvases[ObjectIdentifier(page)] = (page, canvas)
+                applySessionDrawing(session.drawing(for: page), to: canvas)
                 canvas.delegate = self
                 picker.addObserver(canvas)
             }
@@ -298,10 +310,7 @@ struct PadPDFView: UIViewControllerRepresentable {
             finishDrawing(canvas)
             picker.removeObserver(canvas)
             canvas.delegate = nil
-            if session.canvas === canvas {
-                session.canvas = nil
-                session.isUsingTool = false
-            }
+            if session.canvas === canvas { session.canvas = nil }
             if canvases[ObjectIdentifier(page)]?.1 === canvas {
                 canvases.removeValue(forKey: ObjectIdentifier(page))
             }
@@ -332,15 +341,8 @@ struct PadPDFView: UIViewControllerRepresentable {
             let writingChanged = enabled != writingEnabled
             writingEnabled = enabled
             if writingChanged && !enabled {
-                // 撤销/工具取消不保证再收到一次 didEndUsingTool。退出书写必须主动
-                // 结束笔画状态，并在交还 PDFKit 触摸之前收取画布的最终内容。
-                session.isUsingTool = false
-                if let canvas = session.canvas,
-                   let (page, _) = canvases.values.first(where: { $0.1 === canvas }),
-                   canvas.drawing != session.drawing(for: page) {
-                    session.update(canvas.drawing, on: page)
-                }
-                if session.dirty { session.scheduleSave() }
+                // 退出书写可能先于 didEndUsingTool，此时收取仍在进行的一笔。
+                if let canvas = session.canvas { finishDrawing(canvas) }
             }
             if !session.adjustingInk || !session.annotationsVisible {
                 selectedOverlay?.transformView.reset()
@@ -353,14 +355,7 @@ struct PadPDFView: UIViewControllerRepresentable {
                 visibility = session.annotationsVisible
                 session.pdfView?.setNeedsDisplay()
             }
-            for (page, canvas) in canvases.values {
-                // 离屏复用的画布也从会话取最新内容；编辑期间不得用旧模型盖掉预览。
-                if !session.isUsingTool, canvas.drawing != session.drawing(for: page) {
-                    canvas.drawing = session.drawing(for: page)
-                    (canvas.superview as? PageInkOverlay)?.transformView.refreshSelection()
-                }
-                configure(canvas)
-            }
+            for (_, canvas) in canvases.values { configure(canvas) }
             // 先停用画布并释放工具焦点，再切换 PDFKit 的原生手势状态；避免撤销后
             // 仍活跃的 PencilKit 手势与阅读模式抢同一轮触摸。
             if let view = session.pdfView {
@@ -391,7 +386,8 @@ struct PadPDFView: UIViewControllerRepresentable {
         }
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-            guard !transformingInk, !session.isUsingTool else { return }
+            guard !applyingSessionDrawing, !transformingInk, !session.isUsingTool,
+                  session.writing, canvasView.isUserInteractionEnabled else { return }
             guard let (page, _) = canvases.values.first(where: { $0.1 === canvasView }) else { return }
             session.update(canvasView.drawing, on: page)
         }
@@ -407,13 +403,12 @@ struct PadPDFView: UIViewControllerRepresentable {
             }
         }
         func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
-            guard session.canvas === canvasView else { return }
             finishDrawing(canvasView)
         }
         private func finishDrawing(_ canvas: PKCanvasView) {
-            guard !transformingInk,
+            // PDFKit 回收覆盖视图、阅读模式关闭都不是用户的落笔事件。
+            guard session.canvas === canvas, session.isUsingTool, !transformingInk,
                   let (page, _) = canvases.values.first(where: { $0.1 === canvas }) else { return }
-            // 一次落笔/擦除提交一次，预览过程不制造大量撤销记录。
             session.isUsingTool = false
             session.update(canvas.drawing, on: page)
             if session.dirty { session.scheduleSave() }
@@ -421,7 +416,7 @@ struct PadPDFView: UIViewControllerRepresentable {
         func stop() {
             selectedOverlay?.transformView.reset()
             selectedOverlay = nil
-            session.adjustingInk = false
+            if session.adjustingInk { session.adjustingInk = false }
             annotationTap.view?.removeGestureRecognizer(annotationTap)
             inkPress.view?.removeGestureRecognizer(inkPress)
             dismissInk.view?.removeGestureRecognizer(dismissInk)
@@ -437,7 +432,10 @@ struct PadPDFView: UIViewControllerRepresentable {
                 picker.removeObserver(canvas); canvas.delegate = nil
             }
             session.drawingDidChange = nil
-            canvases.removeAll(); session.canvas = nil; session.isUsingTool = false; session.pdfView = nil
+            canvases.removeAll()
+            session.canvas = nil
+            if session.isUsingTool { session.isUsingTool = false }
+            session.pdfView = nil
         }
     }
 }

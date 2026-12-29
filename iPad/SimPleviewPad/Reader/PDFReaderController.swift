@@ -89,7 +89,7 @@ import PDFKit
         let indices = [currentIndex - 1, currentIndex + 1].filter { (0..<document.pageCount).contains($0) }
         previews = previews.filter { indices.contains($0.key) }
         let missing = indices.filter { previews[$0] == nil }
-        guard !missing.isEmpty, let snapshot = try? session.snapshot() else { return }
+        guard !missing.isEmpty, let snapshot = try? session.previewSnapshot() else { return }
         let storage = session.storage
         // 一次最多两张，最长边 1536；不缓存整本文档的动画图像。
         previewTask = Task(priority: .utility) { [weak self] in

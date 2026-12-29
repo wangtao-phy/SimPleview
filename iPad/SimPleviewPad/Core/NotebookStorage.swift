@@ -16,6 +16,13 @@ struct PadFileVersion: Equatable, Sendable {
     }
 }
 
+/// 只在打开时移交一次，之后由阅读器独占 PDFDocument。
+struct PadOpenedPDF {
+    let document: PDFDocument
+    let drawings: [PDFPage: PKDrawing]
+    let paper: NotebookPaper?
+}
+
 struct PadSaveSnapshot: Sendable {
     let background: Data
     let drawings: [Int: PKDrawing]
@@ -58,6 +65,31 @@ actor NotebookStorage {
         }
         return images
     }
+    /// 解析文档和拆出可编辑笔迹时还没有 PDFView，整份文档只在后台访问。
+    /// sending 将独占的文档移给主线程；存储 actor 不保留或继续访问它。
+    func prepareForOpening(_ data: Data, editable: Bool) throws -> sending PadOpenedPDF {
+        try Task.checkCancellation()
+        guard let document = PDFDocument(data: data), !document.isLocked, document.pageCount > 0 else {
+            throw PadError.message("PDF 无法打开、没有页面或需要先解除密码保护。")
+        }
+        var drawings: [PDFPage: PKDrawing] = [:]
+        if editable {
+            for index in 0..<document.pageCount {
+                try Task.checkCancellation()
+                try autoreleasepool {
+                    guard let page = document.page(at: index) else { return }
+                    // 只移除可无损恢复到原生画布的外观，保留其他 PDF 标注。
+                    if let drawing = try VectorInk.takeEditableDrawing(from: page) {
+                        drawings[page] = drawing
+                    }
+                }
+            }
+        }
+        let keywords = document.documentAttributes?[PDFDocumentAttribute.keywordsAttribute] as? [String] ?? []
+        let paper = NotebookPaper.allCases.first { keywords.contains($0.keyword) }
+        return PadOpenedPDF(document: document, drawings: drawings, paper: paper)
+    }
+
     func search(_ data: Data, text: String) throws -> [Int] {
         guard let document = PDFDocument(data: data) else { return [] }
         var result: [Int] = []
@@ -69,10 +101,12 @@ actor NotebookStorage {
         return result
     }
     func read(_ url: URL) throws -> (Data, PadFileVersion) {
+        try Task.checkCancellation()
         var error: NSError?
         var result: Result<(Data, PadFileVersion), Error>?
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &error) { target in
             result = Result {
+                try Task.checkCancellation()
                 let data = try Data(contentsOf: target)
                 guard !data.isEmpty else { throw PadError.message("PDF 文件为空，或尚未从云端下载完成。") }
                 return (data, try PadFileVersion(target))
