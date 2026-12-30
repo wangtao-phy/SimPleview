@@ -55,6 +55,7 @@ struct WebDAVBrowserView: View {
     private func setConnection(_ value: WebDAVConfiguration?) {
         configuration = value
         index = value?.indexID.map { WebDAVIndex(id: $0) }
+        Task { await WebDAVUploadQueue.shared.use(value.map { WebDAVClient(configuration: $0) }) }
     }
 }
 

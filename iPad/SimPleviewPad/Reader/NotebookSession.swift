@@ -43,11 +43,9 @@ final class NotebookSession: ObservableObject {
         }
         return nil
     }
-    var requiresWebDAVConfirmation: Bool {
-        if case .webDAV(.contentHash) = version { return true }
-        return false
-    }
-    var hasCurrentRecovery: Bool { dirty && recoveryRevision == revision }
+    @Published private(set) var webDAVStatus = WebDAVUploadQueue.Status.synced
+    private var hasSeparateRecovery = false
+    var canSyncWebDAV: Bool { !hasSeparateRecovery && (dirty || webDAVStatus != .synced) }
     var canvas: PKCanvasView?
     @Published var isUsingTool = false
     private(set) var isNotebook = false
@@ -68,11 +66,9 @@ final class NotebookSession: ObservableObject {
     private let emptyDrawing = PKDrawing()
     private enum Version {
         case local(PadFileVersion)
-        case webDAV(WebDAVVersion)
+        case webDAV(WebDAVUploadQueue.Basis)
     }
     private var version: Version?
-    private var recoveryRevision: Int?
-    private var remoteWriteBlocked = false
     private var background: Data?
     private var initialPreviewData: Data?
     private var debounce: Task<Void, Never>?
@@ -108,9 +104,9 @@ final class NotebookSession: ObservableObject {
             async let nativeAvailable = NativeRenderingCheck.isAvailable()
             let data: Data, version: Version
             if let webDAV {
-                let remote = try await webDAV.client.read(webDAV.url)
-                data = remote.data
-                version = .webDAV(remote.version)
+                let opened = try await WebDAVUploadQueue.shared.open(webDAV)
+                data = opened.0
+                version = .webDAV(opened.1)
             } else {
                 let local = try await storage.read(url)
                 data = local.0
@@ -196,10 +192,8 @@ final class NotebookSession: ObservableObject {
     }
     func scheduleSave() {
         debounce?.cancel()
-        guard !remoteWriteBlocked || requiresWebDAVConfirmation else { return }
-        let delay = webDAV == nil ? 1 : 8
         debounce = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
             guard let self, !self.isUsingTool else { return }
             _ = await self.save()
         }
@@ -223,58 +217,38 @@ final class NotebookSession: ObservableObject {
         return PadSaveSnapshot(background: background, drawings: byPage)
     }
 
-    /// 关闭与自动保存共用一个任务。兼容模式在用户确认前只保存本机恢复副本。
-    @discardableResult func save(allowCompatibilityWrite: Bool = false) async -> Bool {
-        while let task = saveTask {
-            let ok = await task.value
-            if !ok || !allowCompatibilityWrite { return ok }
-        }
+    /// 关闭与自动保存共用一次本机写入。WebDAV 的网络队列有自己的生命周期。
+    @discardableResult func save() async -> Bool {
+        if let saveTask { return await saveTask.value }
         guard dirty, !isClosed else { return true }
         guard let version else { return false }
-        let recoveryOnly = requiresWebDAVConfirmation && !allowCompatibilityWrite
-        if recoveryOnly && hasCurrentRecovery { return true }
         do {
             let snapshot = try snapshot(), savingRevision = revision
             isSaving = true
             let task = Task { [self] in
-                let outcome: Result<Version?, Error>
+                defer { saveTask = nil; isSaving = false }
                 do {
                     switch version {
                     case .local(let expected):
-                        outcome = .success(.local(try await storage.save(snapshot, to: url, expected: expected)))
-                    case .webDAV(let expected):
+                        self.version = .local(try await storage.save(snapshot, to: url, expected: expected))
+                    case .webDAV(let basis):
                         guard let webDAV else { throw WebDAVFailure.location }
-                        if recoveryOnly {
-                            try await storage.keepRecovery(snapshot, for: url)
-                            outcome = .success(nil)
-                        } else {
-                            outcome = .success(.webDAV(try await storage.save(snapshot, to: webDAV, matching: expected)))
+                        let data = try await storage.render(snapshot)
+                        do {
+                            let staged = try await WebDAVUploadQueue.shared.stage(data, for: webDAV, following: basis)
+                            self.version = .webDAV(staged)
+                        } catch WebDAVFailure.conflict {
+                            // 同一设备的另一个编辑窗口已产生更新，保留各自内容。
+                            try await storage.keepRecovery(data, for: url)
+                            hasSeparateRecovery = true
+                            webDAVStatus = .blocked("此文件已在另一个窗口编辑。这份改动已保存到“恢复的笔记”。")
                         }
                     }
-                } catch { outcome = .failure(error) }
-                // 先结束任务状态，再发出提示。冲突弹窗出现时已经可以另存恢复副本。
-                saveTask = nil
-                isSaving = false
-                switch outcome {
-                case .success(let confirmed):
-                    if let confirmed {
-                        self.version = confirmed
-                        savedRevision = savingRevision
-                        recoveryRevision = nil
-                        remoteWriteBlocked = false
-                        error = nil
-                    } else {
-                        recoveryRevision = savingRevision
-                    }
-                    if dirty && !hasCurrentRecovery { scheduleSave() }
+                    savedRevision = savingRevision
+                    error = nil
+                    if dirty { scheduleSave() }
                     return true
-                case .failure(let error):
-                    if let failure = error as? WebDAVFailure {
-                        switch failure {
-                        case .conflict, .permission, .missing, .login: remoteWriteBlocked = true
-                        default: break
-                        }
-                    }
+                } catch {
                     self.error = error.localizedDescription
                     return false
                 }
@@ -284,11 +258,10 @@ final class NotebookSession: ObservableObject {
         } catch { self.error = error.localizedDescription; return false }
     }
 
-    func close(allowCompatibilityWrite: Bool = false) async -> Bool {
+    func close() async -> Bool {
         debounce?.cancel(); debounce = nil
         while dirty {
-            guard !requiresWebDAVConfirmation || allowCompatibilityWrite else { return false }
-            guard await save(allowCompatibilityWrite: allowCompatibilityWrite) else { return false }
+            guard await save() else { return false }
             await Task.yield()
         }
         isClosed = true
@@ -297,25 +270,19 @@ final class NotebookSession: ObservableObject {
         return true
     }
 
-    /// 远端不可写时仍能安全返回目录，退出前另存最后一个编辑版本。
-    func closeKeepingRecovery() async -> Bool {
-        guard webDAV != nil, !isSaving else { return false }
-        debounce?.cancel(); debounce = nil
-        isSaving = true
-        defer { isSaving = false }
+    func observeWebDAV() async {
+        guard let webDAV else { return }
         do {
-            while dirty && !hasCurrentRecovery {
-                let keptRevision = revision
-                try await storage.keepRecovery(snapshot(), for: url)
-                recoveryRevision = keptRevision
-                if revision == keptRevision { break }
+            for await status in try await WebDAVUploadQueue.shared.statuses(for: webDAV) {
+                if !hasSeparateRecovery, webDAVStatus != status { webDAVStatus = status }
             }
-            isClosed = true
-            return true
-        } catch {
-            self.error = error.localizedDescription
-            return false
-        }
+        } catch { webDAVStatus = .blocked(error.localizedDescription) }
+    }
+
+    func syncNow() async {
+        guard await save(), !hasSeparateRecovery, let webDAV else { return }
+        do { try await WebDAVUploadQueue.shared.retry(webDAV) }
+        catch { self.error = error.localizedDescription }
     }
 
     /// 界面使用从 1 开始的页码，PDFKit 使用从 0 开始的索引。

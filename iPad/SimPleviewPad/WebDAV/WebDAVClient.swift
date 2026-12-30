@@ -41,9 +41,10 @@ struct WebDAVDocument: Identifiable, Sendable {
     var id: URL { url }
 }
 
-enum WebDAVVersion: Sendable {
-    case entityTag(String)
-    case contentHash(SHA256.Digest)
+struct WebDAVVersion: Codable, Equatable, Sendable {
+    let contentHash: Data
+    let entityTag: String?
+    let tagFromDownload: Bool
 }
 
 struct WebDAVClient: Sendable {
@@ -288,8 +289,11 @@ struct WebDAVClient: Sendable {
     }
 
     func read(_ url: URL) async throws -> (data: Data, version: WebDAVVersion) {
-        let (data, tag) = try await readContents(url)
-        return (data, Self.version(for: data, tag: tag))
+        let (data, downloadTag) = try await readContents(url)
+        // CDN 响应的 ETag 不代表原件。重定向时查询原始 WebDAV URL 的版本属性。
+        let tag = if let downloadTag { downloadTag } else { try? await resourceTag(at: url) }
+        try Task.checkCancellation()
+        return (data, WebDAVVersion(contentHash: Self.contentHash(data), entityTag: tag, tagFromDownload: downloadTag != nil))
     }
 
     private func readContents(_ url: URL) async throws -> (data: Data, tag: String?) {
@@ -301,42 +305,95 @@ struct WebDAVClient: Sendable {
     }
 
     func put(_ file: URL, at url: URL, expected: WebDAVVersion) async throws -> WebDAVVersion {
+        let localHash = Self.contentHash(try Data(contentsOf: file, options: .mappedIfSafe))
+        let current = try await read(url).version
+        if current.contentHash == localHash { return current }
+        guard current.contentHash == expected.contentHash else { throw WebDAVFailure.conflict }
+        if let tag = expected.entityTag {
+            guard let currentTag = current.entityTag else { throw WebDAVFailure.unconfirmed }
+            guard tag == currentTag else { throw WebDAVFailure.conflict }
+        }
+
+        // 下载重定向时使用原始地址的版本属性。服务器支持锁时，把最后一次版本
+        // 核对和实际写入放在同一短期锁内，防止两个客户端同时覆盖。
+        let status: Int
+        if !current.tagFromDownload, let tag = current.entityTag, let lock = try await acquireLock(at: url) {
+            let result: Result<Int, Error>
+            do {
+                guard let lockedTag = try await resourceTag(at: url) else { throw WebDAVFailure.unconfirmed }
+                guard lockedTag == tag else { throw WebDAVFailure.conflict }
+                result = .success(try await upload(file, at: url, current: current, lock: lock))
+            } catch { result = .failure(error) }
+            // 写入结束即解锁。取消时也尝试释放，读回校验无需继续占有写锁。
+            await Task { await releaseLock(lock, at: url) }.value
+            status = try result.get()
+        } else {
+            status = try await upload(file, at: url, current: current, lock: nil)
+        }
+
+        // 123 等网盘覆盖现有文件也可能返回 201。只以读回的正文确认版本。
+        let confirmed = try await read(url).version
+        if confirmed.contentHash == localHash { return confirmed }
+        if status != 412, confirmed.contentHash == current.contentHash { throw WebDAVFailure.unconfirmed }
+        throw WebDAVFailure.conflict
+    }
+
+    private func upload(_ file: URL, at url: URL, current: WebDAVVersion, lock: String?) async throws -> Int {
         var request = try makeRequest("PUT", for: url)
         request.setValue("application/pdf", forHTTPHeaderField: "Content-Type")
-        switch expected {
-        case .entityTag(let tag):
-            request.setValue(tag, forHTTPHeaderField: "If-Match")
-        case .contentHash(let expectedHash):
-            // 先查询原地址上的 DAV 属性，再重读正文。下载地址的标识不能用于 PUT。
-            let propertyTag = try? await resourceTag(at: url)
-            try Task.checkCancellation()
-            let current = try await readContents(url)
-            let currentHash = SHA256.hash(data: current.data)
-            if currentHash != expectedHash {
-                // 上次保存可能已到达服务器，只有字节一致时才承认成功。
-                guard try Data(contentsOf: file, options: .mappedIfSafe) == current.data else {
-                    throw WebDAVFailure.conflict
-                }
-                return current.tag.map(WebDAVVersion.entityTag) ?? .contentHash(currentHash)
-            }
-            // 没有精确的服务端版本时，* 只保证文件仍存在。正文核对和上传之间仍可能有并发编辑。
-            request.setValue(current.tag ?? propertyTag ?? "*", forHTTPHeaderField: "If-Match")
-        }
+        request.setValue(current.entityTag ?? "*", forHTTPHeaderField: "If-Match")
+        if let lock { request.setValue("(\(lock))", forHTTPHeaderField: "If") }
         try Task.checkCancellation()
         let response: URLResponse
         do { (_, response) = try await session.upload(for: request, fromFile: file) }
         catch { throw Self.networkError(error) }
         guard let http = response as? HTTPURLResponse else { throw WebDAVFailure.response }
-        switch http.statusCode {
-        case 200, 204:
-            if let tag = Self.strongTag(http.value(forHTTPHeaderField: "ETag")) { return .entityTag(tag) }
-        case 412: break
-        default: throw WebDAVFailure(status: http.statusCode)
+        let status = http.statusCode
+        guard (200..<300).contains(status) || status == 412 else { throw WebDAVFailure(status: status) }
+        return status
+    }
+
+    private func acquireLock(at url: URL) async throws -> String? {
+        var request = try makeRequest("LOCK", for: url)
+        request.setValue("0", forHTTPHeaderField: "Depth")
+        request.setValue("Second-300", forHTTPHeaderField: "Timeout")
+        request.setValue("*", forHTTPHeaderField: "If-Match")
+        request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("""
+        <D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>
+        """.utf8)
+        let response = try await lockRequest(request)
+        switch response.statusCode {
+        case 400, 403, 405, 501: return nil
+        case 200, 201:
+            // 锁令牌是服务端的透明值。123 等服务器在尖括号内返回裸标识，
+            // 只校验它能安全地原样放回请求头，不按 URL 解释。
+            guard let token = response.value(forHTTPHeaderField: "Lock-Token")?.trimmingCharacters(in: .whitespaces),
+                  token.first == "<", token.last == ">", (3...2048).contains(token.utf8.count),
+                  token.dropFirst().dropLast().utf8.allSatisfy({ (0x21...0x7e).contains($0) && $0 != 60 && $0 != 62 }) else {
+                throw WebDAVFailure.unconfirmed
+            }
+            if response.statusCode == 201 {
+                await releaseLock(token, at: url)
+                throw WebDAVFailure.missing
+            }
+            return token
+        default: throw WebDAVFailure(status: response.statusCode)
         }
-        // 无新版本号时读回核对。412 也可能来自上次已经落盘、但客户端没收到响应的写入。
-        let current = try await readContents(url)
-        guard try Data(contentsOf: file, options: .mappedIfSafe) == current.data else { throw WebDAVFailure.conflict }
-        return Self.version(for: current.data, tag: current.tag)
+    }
+
+    private func releaseLock(_ token: String, at url: URL) async {
+        guard var request = try? makeRequest("UNLOCK", for: url) else { return }
+        request.setValue(token, forHTTPHeaderField: "Lock-Token")
+        _ = try? await lockRequest(request)
+    }
+
+    private func lockRequest(_ request: URLRequest) async throws -> HTTPURLResponse {
+        let response: URLResponse
+        do { (_, response) = try await session.data(for: request) }
+        catch { throw Self.networkError(error) }
+        guard let http = response as? HTTPURLResponse else { throw WebDAVFailure.response }
+        return http
     }
 
     private func resourceTag(at url: URL) async throws -> String? {
@@ -381,8 +438,8 @@ struct WebDAVClient: Sendable {
         return (try Data(contentsOf: file, options: .mappedIfSafe), http)
     }
 
-    private static func version(for data: Data, tag: String?) -> WebDAVVersion {
-        tag.map(WebDAVVersion.entityTag) ?? .contentHash(SHA256.hash(data: data))
+    private static func contentHash(_ data: Data) -> Data {
+        Data(SHA256.hash(data: data))
     }
 
     private static func strongTag(_ value: String?) -> String? {
@@ -458,7 +515,7 @@ private final class WebDAVRedirects: NSObject, URLSessionTaskDelegate {
 }
 
 enum WebDAVFailure: LocalizedError {
-    case connection, location, response, size, login, permission, missing, conflict, locked, status(Int)
+    case connection, unconfirmed, location, response, size, login, permission, missing, conflict, locked, status(Int)
 
     init(status: Int) {
         switch status {
@@ -474,13 +531,14 @@ enum WebDAVFailure: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .connection: "无法连接 WebDAV，请检查网络、地址或 HTTPS 证书。"
+        case .unconfirmed: "WebDAV 暂未确认更新，稍后会再核对。"
         case .location: "WebDAV 路径超出了已连接的目录。"
         case .response: "WebDAV 返回了空文件或无法读取的目录响应。"
         case .size: "WebDAV 文件或目录响应超过了可打开的大小。"
         case .login: "WebDAV 登录失败，请检查用户名与应用密码。"
         case .permission: "此 WebDAV 帐号没有执行该操作的权限。"
         case .missing: "WebDAV 上的文件或目录已移走。"
-        case .conflict: "服务器上的 PDF 已修改。你的标注仍保存在本机恢复副本中。"
+        case .conflict: "服务器上的 PDF 已修改，已保留本机改动。"
         case .locked: "这个 PDF 正被其他客户端锁定，请稍后保存。"
         case .status(let status): "WebDAV 请求未完成（HTTP \(status)）。"
         }

@@ -210,18 +210,8 @@ actor NotebookStorage {
         return version
     }
 
-    func save(_ snapshot: PadSaveSnapshot, to document: WebDAVDocument,
-              matching version: WebDAVVersion) async throws -> WebDAVVersion {
-        guard let recovery = try writeRecovery(render(snapshot), for: document.url) else {
-            throw PadError.message("无法创建 WebDAV 恢复副本。")
-        }
-        let confirmed = try await document.client.put(recovery, at: document.url, expected: version)
-        try? FileManager.default.removeItem(at: recovery)
-        return confirmed
-    }
-
-    func keepRecovery(_ snapshot: PadSaveSnapshot, for url: URL) throws {
-        guard try writeRecovery(render(snapshot), for: url) != nil else {
+    func keepRecovery(_ data: Data, for url: URL) throws {
+        guard try writeRecovery(data, for: url) != nil else {
             throw PadError.message("无法创建恢复副本。")
         }
     }

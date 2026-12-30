@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import PDFKit
 import UniformTypeIdentifiers
 
@@ -22,8 +23,6 @@ struct NotebookReaderView: View {
     @State private var exporting = false
     @State private var preparing = false
     @State private var searching = false
-    @State private var pendingWebDAVAction: WebDAVAction?
-    private enum WebDAVAction { case save, close }
     var onOpened: (() -> Void)?
     init(url: URL, onOpened: (() -> Void)? = nil) {
         _session = StateObject(wrappedValue: NotebookSession(url: url))
@@ -71,35 +70,37 @@ struct NotebookReaderView: View {
             } else { annotationControls.padding(8) }
         }
         .overlay(alignment: .bottomTrailing) { pageControls.padding(8) }
+        .overlay(alignment: .bottom) {
+            if case .blocked = session.webDAVStatus {
+                Text("已保存到本机 · WebDAV 待处理")
+                    .font(.caption)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.bottom, 12)
+                    .allowsHitTesting(false)
+            }
+        }
         .ignoresSafeArea(.keyboard)
         .interactiveDismissDisabled()
         .task { await session.open() }
+        .task { await session.observeWebDAV() }
         .onChange(of: session.document != nil) { _, ready in
             if ready { onOpened?() }
         }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { Task { await session.save() } } }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .inactive,
+                  session.dirty || session.webDAVStatus == .pending || session.webDAVStatus == .uploading else { return }
+            let activity = PDFSaveActivity()
+            Task {
+                if await session.save(), let document = session.webDAV {
+                    await WebDAVUploadQueue.shared.finishPending(document)
+                }
+                activity.end()
+            }
+        }
         .alert("操作未完成", isPresented: Binding(get: { session.error != nil }, set: { if !$0 { session.error = nil } })) {
             Button("好") { session.error = nil }
-            if session.webDAV != nil && session.dirty {
-                Button("保留恢复副本并关闭") {
-                    session.error = nil
-                    Task { if await session.closeKeepingRecovery() { dismiss() } }
-                }
-            }
         } message: { Text(session.error ?? "") }
-        .alert("写回 WebDAV 原文件？", isPresented: Binding(
-            get: { pendingWebDAVAction != nil }, set: { if !$0 { pendingWebDAVAction = nil } }
-        ), presenting: pendingWebDAVAction) { action in
-            Button("核对后写回") { perform(action, confirmed: true) }
-            if action == .close {
-                Button("保留本机副本并关闭") {
-                    Task { if await session.closeKeepingRecovery() { dismiss() } }
-                }
-            }
-            Button("取消", role: .cancel) { }
-        } message: { _ in
-            Text("服务器未提供可用于自动写回的版本标识。应用会先保留本机副本并核对原文件。保存期间，请避免在其他设备同时编辑这份 PDF。")
-        }
         .sheet(item: $session.textRequest) { request in
             AnnotationTextEditor(request: request) { text in session.saveAnnotationText(text, for: request) }
         }
@@ -124,7 +125,7 @@ struct NotebookReaderView: View {
     private func navigationControls(expanded: Bool) -> some View {
         HStack(alignment: .top) {
             Button(session.webDAV == nil ? "书架" : "返回 WebDAV", systemImage: "chevron.backward") {
-                perform(.close)
+                Task { if await session.close() { dismiss() } }
             }
             .disabled(session.isSaving)
             .help(session.title)
@@ -140,15 +141,17 @@ struct NotebookReaderView: View {
                 } label: {
                     Label("翻页效果", systemImage: session.pageTurning == .curl ? "book" : "arrow.up.and.down")
                 }
-                Button {
-                    perform(.save)
-                } label: {
-                    Label("保存", systemImage: session.isSaving ? "arrow.trianglehead.2.clockwise"
-                          : session.dirty ? "square.and.arrow.down" : "checkmark.circle")
+                if session.webDAV == nil {
+                    Button {
+                        Task { await session.save() }
+                    } label: {
+                        Label("保存", systemImage: session.isSaving ? "arrow.trianglehead.2.clockwise"
+                              : session.dirty ? "square.and.arrow.down" : "checkmark.circle")
+                    }
+                    .disabled(session.document == nil || session.isSaving || session.isReadOnly)
+                    .accessibilityValue(saveStatus)
+                    .help("将修改写入文件")
                 }
-                .disabled(session.document == nil || session.isSaving || session.isReadOnly)
-                .accessibilityValue(saveStatus)
-                .help(session.webDAV == nil ? "将修改写入文件" : "将修改写回 WebDAV 上的原 PDF")
                 if expanded {
                     Menu { exportOptions } label: { Label("导出", systemImage: "square.and.arrow.up") }
                         .disabled(preparing || session.document == nil)
@@ -156,6 +159,15 @@ struct NotebookReaderView: View {
                 Menu {
                     Text(session.title)
                     Picker("新页纸张", selection: $session.paper) { ForEach(NotebookPaper.allCases) { Text($0.rawValue).tag($0) } }.disabled(session.isReadOnly)
+                    if session.webDAV != nil {
+                        if let status = webDAVStatusText { Text(status) }
+                        if session.canSyncWebDAV {
+                            Button("立即同步", systemImage: "arrow.trianglehead.2.clockwise") {
+                                Task { await session.syncNow() }
+                            }
+                            .disabled(session.isSaving)
+                        }
+                    }
                     Button("添加页面", systemImage: "doc.badge.plus") { session.insertPage() }.disabled(session.isReadOnly)
                     Button("复制当前页", systemImage: "plus.square.on.square") { session.duplicatePage() }.disabled(session.isReadOnly)
                     Button("删除当前页", systemImage: "trash", role: .destructive) { deletePage = true }.disabled(session.isReadOnly || (session.document?.pageCount ?? 0) < 2)
@@ -172,25 +184,15 @@ struct NotebookReaderView: View {
 
     private var saveStatus: String {
         if session.isSaving { return "保存中" }
-        if session.hasCurrentRecovery { return "本机已暂存，待写回" }
         return session.dirty ? "待保存" : "已保存"
     }
 
-    private func perform(_ action: WebDAVAction, confirmed: Bool = false) {
-        if !confirmed, session.dirty, session.requiresWebDAVConfirmation {
-            pendingWebDAVAction = action
-            return
-        }
-        Task {
-            switch action {
-            case .save: await session.save(allowCompatibilityWrite: confirmed)
-            case .close:
-                if await session.close(allowCompatibilityWrite: confirmed) {
-                    dismiss()
-                } else if !confirmed, session.requiresWebDAVConfirmation, session.error == nil {
-                    pendingWebDAVAction = .close
-                }
-            }
+    private var webDAVStatusText: String? {
+        switch session.webDAVStatus {
+        case .synced: return nil
+        case .pending: return "本机已保存，等待同步"
+        case .uploading: return "正在同步 WebDAV"
+        case .blocked(let reason): return "本机已保存。\(reason)"
         }
     }
 
@@ -244,6 +246,23 @@ struct NotebookReaderView: View {
             do { export = PDFExportFile(data: try await session.storage.render(session.snapshot(), flattened: flattened)); exporting = true }
             catch { session.error = error.localizedDescription }
         }
+    }
+}
+
+/// 先完成本机写入，再用 iPadOS 给的短时机会同步。到期后持久队列仍可恢复。
+@MainActor private final class PDFSaveActivity {
+    private var identifier = UIBackgroundTaskIdentifier.invalid
+
+    init() {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: "Save PDF draft") { [weak self] in
+            MainActor.assumeIsolated { self?.end() }
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(identifier)
+        identifier = .invalid
     }
 }
 
