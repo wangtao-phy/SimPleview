@@ -7,12 +7,24 @@ actor WebDAVIndex {
     private let file: URL
     private var database: Database?
     private var discarded = false
+    private var entryRevision = 0
+
+    struct Matches: Sendable {
+        let result: WebDAVClient.SearchResults
+        let revision: Int
+        let fresh: Bool
+    }
+
+    private typealias Updates = AsyncThrowingStream<WebDAVClient.SearchUpdate, Error>
+    private typealias ScanResult = Result<WebDAVClient.SearchResults, Error>
     private struct Refresh {
-        let task: Task<WebDAVClient.SearchResults, Error>
+        let task: Task<Void, Never>
         var latest: WebDAVClient.SearchProgress?
-        var listeners: [AsyncStream<WebDAVClient.SearchProgress>.Continuation] = []
+        var listeners: [UUID: Updates.Continuation] = [:]
     }
     private var refreshes: [String: Refresh] = [:]
+    private var incomplete: [String: (retryAfter: ContinuousClock.Instant, result: ScanResult)] = [:]
+    private let clock = ContinuousClock()
 
     init(id: UUID, cacheDirectory: URL = .cachesDirectory) {
         file = cacheDirectory.appending(path: "WebDAV", directoryHint: .isDirectory)
@@ -21,49 +33,88 @@ actor WebDAVIndex {
 
     func discard() {
         discarded = true
-        for refresh in refreshes.values { refresh.task.cancel() }
+        for refresh in refreshes.values {
+            refresh.task.cancel()
+            for listener in refresh.listeners.values { listener.finish(throwing: CancellationError()) }
+        }
         refreshes.removeAll()
+        incomplete.removeAll()
         database = nil
         try? FileManager.default.removeItem(at: file)
     }
 
-    /// 搜索词只用于查询 SQLite；同一目录正在核对时，后续搜索继续等待同一任务。
-    func refresh(using client: WebDAVClient, under directory: URL, force: Bool,
-                 progress: AsyncStream<WebDAVClient.SearchProgress>.Continuation) async throws -> WebDAVClient.SearchResults {
+    /// 核对任务只跟目录有关。更换关键词时结束旧的订阅，继续使用同一轮核对。
+    func refresh(using client: WebDAVClient, under directory: URL, force: Bool)
+        throws -> AsyncThrowingStream<WebDAVClient.SearchUpdate, Error> {
         try Task.checkCancellation()
         guard !discarded else { throw CancellationError() }
         let key = try WebDAVPath.directoryKey(directory)
-        let task: Task<WebDAVClient.SearchResults, Error>
-        if let refresh = refreshes[key] {
-            task = refresh.task
-            if let latest = refresh.latest { progress.yield(latest) }
-        } else {
-            if !force, try isFresh(directory) { return .init() }
-            task = Task {
-                defer { refreshes[key] = nil }
-                return try await client.refreshIndex(under: directory, index: self, force: force) { update in
-                    await self.report(update, at: key)
+        let (updates, output) = Updates.makeStream(bufferingPolicy: .bufferingNewest(1))
+        if refreshes[key] == nil {
+            let now = clock.now
+            incomplete = incomplete.filter { $0.value.retryAfter > now }
+            if !force {
+                if try isFresh(directory) {
+                    Self.complete(output, with: .success(.init()))
+                    return updates
+                }
+                if let last = incomplete[key] {
+                    Self.complete(output, with: last.result)
+                    return updates
+                }
+            }
+            incomplete[key] = nil
+            let task = Task(priority: .utility) {
+                do {
+                    let result = try await client.refreshIndex(under: directory, index: self, force: force) { update in
+                        await self.report(update, at: key)
+                    }
+                    finishRefresh(key, with: .success(result))
+                } catch {
+                    finishRefresh(key, with: .failure(error))
                 }
             }
             refreshes[key] = Refresh(task: task)
         }
-        refreshes[key]?.listeners.append(progress)
-        // 更换关键词只结束当前观察，正在建立的目录索引仍供下一次搜索复用。
-        return try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            progress.finish()
+        let id = UUID()
+        refreshes[key]?.listeners[id] = output
+        if let latest = refreshes[key]?.latest { output.yield(.progress(latest)) }
+        output.onTermination = { [weak self] _ in
+            Task { await self?.removeListener(id, from: key) }
         }
+        return updates
+    }
+
+    private func removeListener(_ id: UUID, from key: String) {
+        refreshes[key]?.listeners[id] = nil
     }
 
     private func report(_ progress: WebDAVClient.SearchProgress, at key: String) {
-        guard var refresh = refreshes[key] else { return }
-        refresh.latest = progress
-        refresh.listeners = refresh.listeners.filter { listener in
-            if case .terminated = listener.yield(progress) { return false }
-            return true
+        refreshes[key]?.latest = progress
+        guard let listeners = refreshes[key]?.listeners.values else { return }
+        for listener in listeners { listener.yield(.progress(progress)) }
+    }
+
+    private func finishRefresh(_ key: String, with result: ScanResult) {
+        guard let refresh = refreshes.removeValue(forKey: key) else { return }
+        let incompleteScan: Bool
+        switch result {
+        case .success(let summary): incompleteScan = summary.unreadableFolders > 0
+        case .failure(let error): incompleteScan = !(error is CancellationError)
         }
-        refreshes[key] = refresh
+        // 断网时连续输入不重复发起网络请求；手动下拉或重试可以立即核对。
+        if incompleteScan { incomplete[key] = (clock.now.advanced(by: .seconds(20)), result) }
+        for listener in refresh.listeners.values { Self.complete(listener, with: result) }
+    }
+
+    private static func complete(_ output: Updates.Continuation, with result: ScanResult) {
+        switch result {
+        case .success(let info):
+            output.yield(.finished(info))
+            output.finish()
+        case .failure(let error):
+            output.finish(throwing: error)
+        }
     }
 
     func isFresh(_ directory: URL) throws -> Bool {
@@ -126,10 +177,12 @@ actor WebDAVIndex {
         return token
     }
 
-    func search(_ text: String, under directory: URL) throws -> WebDAVClient.SearchResults {
+    func search(_ text: String, under directory: URL, after knownRevision: Int? = nil) throws -> Matches? {
         try Task.checkCancellation()
+        // 核对未改变目录内容时，直接复用界面手里的匹配结果，无需重复扫描 SQLite。
+        guard knownRevision != entryRevision else { return nil }
         let terms = Self.fold(text).split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !terms.isEmpty else { return .init() }
+        guard !terms.isEmpty else { return Matches(result: .init(), revision: entryRevision, fresh: false) }
         // 限制长段粘贴内容生成的 SQL 深度。超出时仍可在线搜索。
         guard terms.count <= 128 else { throw CocoaError(.fileReadUnknown) }
         let display = Array(repeating: "instr(e.folded_title, ?) > 0", count: terms.count).joined(separator: " AND ")
@@ -145,7 +198,8 @@ actor WebDAVIndex {
                 if result.entries.count == 200 { result.reachedResultLimit = true }
                 else if let entry = Self.entry(row) { result.entries.append(entry) }
             }
-        return result
+        let fresh = if knownRevision == nil { try isFresh(directory) } else { false }
+        return Matches(result: result, revision: entryRevision, fresh: fresh)
     }
 
     /// 已读取的条目立即入库。只有完整的目录响应才能确认哪些条目已删除。
@@ -186,6 +240,7 @@ actor WebDAVIndex {
                           Self.fold(entry.title), Self.fold(entry.url.lastPathComponent)])
             }
         }
+        if !removed.isEmpty || !addedOrChanged.isEmpty { entryRevision &+= 1 }
     }
 
     func remove(_ directory: URL) throws {
@@ -197,6 +252,7 @@ actor WebDAVIndex {
             try removeTree(key, db: db)
             // 子目录临时返回 404 或 403 时保留父目录的入口，后续仍可重新验证。
         }
+        entryRevision &+= 1
     }
 
     private func invalidateAncestors(of key: String, db: Database) throws {

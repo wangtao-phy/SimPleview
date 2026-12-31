@@ -279,8 +279,8 @@ struct RecentPDFView: View {
                 do { opened = .webDAV(try store.document(for: entry)) }
                 catch { store.error = error.localizedDescription }
             } label: {
-                // 书架只显示已打开过的路径，不为封面再下载远端 PDF。
-                DocumentCoverView(url: nil, title: entry.title, detail: entry.url.deletingLastPathComponent().lastPathComponent)
+                DocumentCoverView(url: nil, title: entry.title, revision: coverRevision,
+                                  detail: entry.url.deletingLastPathComponent().lastPathComponent, webDAV: entry)
             }
             .buttonStyle(.plain)
             .contextMenu { Button("移除记录", systemImage: "clock.badge.xmark") { store.remove(entry) } }

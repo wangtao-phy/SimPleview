@@ -132,6 +132,10 @@ final class NotebookSession: ObservableObject {
             self.version = version
             document = prepared.document
             error = nil
+            if let webDAV {
+                // 复用阅读器已收到的 PDF；封面渲染不阻塞页面出现，也不另发下载。
+                Task(priority: .utility) { await DocumentCoverCache.shared.store(data, for: webDAV) }
+            }
         } catch is CancellationError {
             if !isClosed { openingFailure = "打开已取消，请重试。" }
         } catch {

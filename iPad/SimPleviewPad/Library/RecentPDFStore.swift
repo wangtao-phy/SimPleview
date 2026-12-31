@@ -9,7 +9,7 @@ struct RecentPDF: Codable, Identifiable {
     var isInICloud: Bool? = nil
 }
 
-struct RecentWebDAVPDF: Codable, Identifiable {
+struct RecentWebDAVPDF: Codable, Identifiable, Equatable, Sendable {
     let url: URL
     let title: String
     var connectionID: UUID

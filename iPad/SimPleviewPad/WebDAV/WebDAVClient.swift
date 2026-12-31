@@ -82,6 +82,11 @@ struct WebDAVClient: Sendable {
         let onlineResults: SearchResults?
     }
 
+    enum SearchUpdate: Sendable {
+        case progress(SearchProgress)
+        case finished(SearchResults)
+    }
+
     struct DirectoryListing: Sendable {
         let entries: [WebDAVEntry]
         let hasUnavailableChildren: Bool
@@ -200,20 +205,21 @@ struct WebDAVClient: Sendable {
         return (listing, indexed)
     }
 
-    func search(_ text: String, under directory: URL, index: WebDAVIndex? = nil, force: Bool = false,
-                progress: AsyncStream<SearchProgress>.Continuation) async throws -> SearchResults {
-        defer { progress.finish() }
-        let terms = text.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !terms.isEmpty else { return SearchResults() }
-        let directory = WebDAVPath.directory(directory)
-        if let index {
-            let scan = try await index.refresh(using: self, under: directory, force: force, progress: progress)
-            var result = try await index.search(text, under: directory)
-            result.scannedFolders = scan.scannedFolders
-            result.unreadableFolders = scan.unreadableFolders
-            return result
+    /// 索引无法读取时才逐目录在线匹配。离开当前查询会取消这条专用扫描。
+    func searchOnline(_ text: String, under directory: URL) -> AsyncThrowingStream<SearchUpdate, Error> {
+        let (updates, output) = AsyncThrowingStream<SearchUpdate, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let task = Task {
+            do {
+                let terms = text.split(whereSeparator: \.isWhitespace).map(String.init)
+                let result = try await scan(under: WebDAVPath.directory(directory), terms: terms, index: nil, force: false) {
+                    output.yield(.progress($0))
+                }
+                output.yield(.finished(result))
+                output.finish()
+            } catch { output.finish(throwing: error) }
         }
-        return try await scan(under: directory, terms: terms, index: nil, force: force) { progress.yield($0) }
+        output.onTermination = { _ in task.cancel() }
+        return updates
     }
 
     func refreshIndex(under directory: URL, index: WebDAVIndex, force: Bool,
@@ -232,8 +238,6 @@ struct WebDAVClient: Sendable {
             var cursor = 0, inFlight = 0
             var result = SearchResults()
             var indexedAll = index != nil
-            let clock = ContinuousClock()
-            var nextUpdate = clock.now
             while true {
                 try Task.checkCancellation()
                 while inFlight < Self.maxConcurrentRequests, cursor < queue.count {
@@ -284,12 +288,11 @@ struct WebDAVClient: Sendable {
                     if result.scannedFolders == 1 { throw error }
                     result.unreadableFolders += 1
                 }
-                if clock.now >= nextUpdate || result.scannedFolders == visited.count {
-                    nextUpdate = clock.now.advanced(by: .milliseconds(350))
-                    await onProgress(SearchProgress(checkedFolders: result.scannedFolders,
-                                                    discoveredFolders: visited.count,
-                                                    onlineResults: index == nil ? result : nil))
-                }
+                // 每次目录完成都保留一个最新快照，界面负责限频。若后续目录很慢，
+                // 本次入库的匹配仍能显示，不需要等到下一次网络响应。
+                await onProgress(SearchProgress(checkedFolders: result.scannedFolders,
+                                                discoveredFolders: visited.count,
+                                                onlineResults: index == nil ? result : nil))
             }
             if let index {
                 if indexedAll, result.unreadableFolders == 0 { try await index.markFresh(directory) }
@@ -305,6 +308,27 @@ struct WebDAVClient: Sendable {
         let tag = if let downloadTag { downloadTag } else { try? await resourceTag(at: url) }
         try Task.checkCancellation()
         return (data, WebDAVVersion(contentHash: Self.contentHash(data), entityTag: tag, tagFromDownload: downloadTag != nil))
+    }
+
+    /// 只为旧打开记录补封面。大文档在用户主动打开时利用已有正文生成封面。
+    func readForCover(_ url: URL) async throws -> Data {
+        let limit = 12 * 1024 * 1024
+        var request = try makeRequest("GET", for: url)
+        request.timeoutInterval = 15
+        let (bytes, response) = try await session.bytes(for: request)
+        // 服务端忽略长度或采用分块传输时，也在达到本机上限后终止网络任务。
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw WebDAVFailure.response }
+        let length = response.expectedContentLength
+        guard length <= limit else { throw WebDAVFailure.size }
+        var data = Data()
+        if length > 0 { data.reserveCapacity(Int(length)) }
+        for try await byte in bytes {
+            guard data.count < limit else { throw WebDAVFailure.size }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        return data
     }
 
     private func readContents(_ url: URL) async throws -> (data: Data, tag: String?) {

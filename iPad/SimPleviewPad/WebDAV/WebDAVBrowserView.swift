@@ -165,7 +165,7 @@ private struct WebDAVFolderView: View {
         let query: Query
         var result = WebDAVClient.SearchResults()
         var loading = true
-        var fromCache = false
+        var hasLocalIndex = false
         var failure: String?
         var progress: WebDAVClient.SearchProgress?
     }
@@ -176,7 +176,12 @@ private struct WebDAVFolderView: View {
 
     var body: some View {
         let request = query
-        let state = snapshot.flatMap { $0.query == request ? $0 : nil } ?? Snapshot(query: request)
+        // 本机查询完成前保留已经绘制的文件行，避免输入每个字时列表先清空一帧。
+        let state = snapshot.flatMap {
+            $0.query == request || (!$0.query.text.isEmpty && !request.text.isEmpty && $0.hasLocalIndex) ? $0 : nil
+        } ?? Snapshot(query: request)
+        let isCurrent = state.query == request
+        let failure = isCurrent ? state.failure : nil
         let result = state.result
         List {
             if state.loading {
@@ -184,14 +189,16 @@ private struct WebDAVFolderView: View {
                     ProgressView("正在读取目录…")
                 } else if let progress = state.progress {
                     ProgressView(value: Double(progress.checkedFolders), total: Double(progress.discoveredFolders)) {
-                        Text("已检查 \(progress.checkedFolders) / 已发现 \(progress.discoveredFolders) 个目录")
+                        Text("更新网盘目录 · \(progress.checkedFolders) / \(progress.discoveredFolders)")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     .progressViewStyle(.linear)
-                } else {
-                    ProgressView(state.fromCache ? "正在核对服务器目录…" : "正在搜索目录…")
+                } else if isCurrent && snapshot?.query == request {
+                    ProgressView(state.hasLocalIndex ? "正在更新网盘目录…" : "正在搜索网盘…")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if let failure = state.failure, !state.fromCache {
+            if let failure, !state.hasLocalIndex {
                 ContentUnavailableView {
                     Label("暂时无法读取", systemImage: "externaldrive.badge.exclamationmark")
                 } description: {
@@ -210,6 +217,7 @@ private struct WebDAVFolderView: View {
                         }
                     } else {
                         Button {
+                            guard isCurrent else { return }
                             opened = WebDAVDocument(client: client, url: entry.url, title: entry.title)
                         } label: {
                             Label {
@@ -224,24 +232,27 @@ private struct WebDAVFolderView: View {
                         }
                     }
                 }
-                if !state.loading {
-                    if let failure = state.failure {
-                        LabeledContent {
-                            Button("重试") { refreshID = UUID() }
-                        } label: {
-                            Text("当前显示本机索引，可能未包含最新改动。\n\(failure)")
-                        }
-                    } else if result.unreadableFolders > 0 {
-                        LabeledContent {
-                            Button("重试") { refreshID = UUID() }
-                        } label: {
-                            Text("有 \(result.unreadableFolders) 个目录未能完整读取，搜索结果可能不完整。")
-                        }
+                if let failure {
+                    LabeledContent {
+                        Button("重试") { refreshID = UUID() }
+                    } label: {
+                        Text("当前显示本机索引，可能未包含最新改动。\n\(failure)")
                     }
-                    if result.reachedResultLimit {
-                        Text("已显示 \(result.entries.count) 个匹配文件。可输入更具体的关键词。")
+                } else if isCurrent && result.unreadableFolders > 0 {
+                    LabeledContent {
+                        Button("重试") { refreshID = UUID() }
+                    } label: {
+                        Text("有 \(result.unreadableFolders) 个目录未能完整读取，搜索结果可能不完整。")
+                    }
+                }
+                if isCurrent && result.reachedResultLimit {
+                    Text("已显示 \(result.entries.count) 个匹配文件。可输入更具体的关键词。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } else if isCurrent && result.entries.isEmpty {
+                    if state.hasLocalIndex && (state.loading || failure != nil || result.unreadableFolders > 0) {
+                        Text("本机索引暂未找到匹配文件")
                             .font(.footnote).foregroundStyle(.secondary)
-                    } else if result.entries.isEmpty && result.unreadableFolders == 0 && state.failure == nil {
+                    } else if !state.loading && result.unreadableFolders == 0 && failure == nil {
                         ContentUnavailableView(request.text.isEmpty ? "此目录没有 PDF" : "没有找到匹配的文件",
                                                systemImage: "doc")
                     }
@@ -258,70 +269,92 @@ private struct WebDAVFolderView: View {
     }
 
     private func load(_ request: Query) async {
-        guard !Task.isCancelled, query == request else { return }
+        guard isCurrent(request) else { return }
         // 返回搜索结果时保留现有列表。输入新关键词或下拉刷新会生成新请求。
         if !request.text.isEmpty, snapshot?.query == request, snapshot?.loading == false { return }
+        if request.text.isEmpty { await loadDirectory(request) }
+        else { await loadMatches(request) }
+    }
+
+    private func loadDirectory(_ request: Query) async {
         snapshot = Snapshot(query: request)
-        let force = request.refreshID != finishedRefreshID
-        var cached: WebDAVClient.SearchResults?
         do {
-            let result: WebDAVClient.SearchResults
-            if request.text.isEmpty {
-                let listing = try await client.fetchDirectory(directory)
-                try? await index?.record(listing, at: directory)
-                result = .init(entries: listing.entries, unreadableFolders: listing.hasUnavailableChildren ? 1 : 0)
-            } else {
-                cached = try? await index?.search(request.text, under: directory)
-                let fresh = !force && cached != nil
-                    ? (try? await index?.isFresh(directory)) == true : false
-                guard !Task.isCancelled, query == request else { return }
-                if fresh, let cached {
-                    snapshot = Snapshot(query: request, result: cached, loading: false)
-                    return
-                }
-                if let cached, !cached.entries.isEmpty {
-                    snapshot = Snapshot(query: request, result: cached, fromCache: true)
-                }
-                // 输入停顿后才开始更新。关键词改变只取消这个结果视图，
-                // 同一目录已经开始的更新由索引接管。
-                try await Task.sleep(for: .milliseconds(350))
-                let searchIndex = cached == nil ? nil : index
-                let (updates, progress) = AsyncStream.makeStream(of: WebDAVClient.SearchProgress.self,
-                                                               bufferingPolicy: .bufferingNewest(1))
-                let displayProgress = Task { @MainActor in
-                    for await event in updates {
-                        let partial = if let online = event.onlineResults { online }
-                            else { try? await searchIndex?.search(request.text, under: directory) }
-                        guard !Task.isCancelled, query == request, var state = snapshot, state.loading else { return }
-                        state.progress = event
-                        if let partial {
-                            state.result = partial
-                            state.fromCache = event.onlineResults == nil && !partial.entries.isEmpty
-                        }
-                        snapshot = state
-                    }
-                }
-                defer { displayProgress.cancel() }
-                result = try await client.search(request.text, under: directory, index: searchIndex, force: force,
-                                                 progress: progress)
-            }
-            guard !Task.isCancelled, query == request else { return }
-            finishedRefreshID = request.refreshID
+            let listing = try await client.fetchDirectory(directory)
+            try? await index?.record(listing, at: directory)
+            guard isCurrent(request) else { return }
+            let result = WebDAVClient.SearchResults(entries: listing.entries,
+                unreadableFolders: listing.hasUnavailableChildren ? 1 : 0)
             snapshot = Snapshot(query: request, result: result, loading: false)
         } catch {
-            guard !Task.isCancelled, query == request else { return }
-            finishedRefreshID = request.refreshID
-            switch error as? WebDAVFailure {
-            case .login?, .permission?, .missing?: cached = nil
-            default:
-                if let state = snapshot, state.fromCache { cached = state.result }
-            }
-            if let cached, !cached.entries.isEmpty {
-                snapshot = Snapshot(query: request, result: cached, loading: false,
-                                    fromCache: true, failure: error.localizedDescription)
+            guard isCurrent(request) else { return }
+            snapshot = Snapshot(query: request, loading: false, failure: error.localizedDescription)
+        }
+        finishedRefreshID = request.refreshID
+    }
+
+    private func loadMatches(_ request: Query) async {
+        let force = request.refreshID != finishedRefreshID
+        let local = try? await index?.search(request.text, under: directory)
+        guard isCurrent(request) else { return }
+        if !force, let local, local.fresh {
+            snapshot = Snapshot(query: request, result: local.result, loading: false, hasLocalIndex: true)
+            return
+        }
+        var revision = local?.revision
+        var state = Snapshot(query: request, result: local?.result ?? .init(), hasLocalIndex: local != nil)
+        if state.hasLocalIndex, snapshot?.hasLocalIndex == true, snapshot?.loading == true {
+            state.progress = snapshot?.progress
+        }
+        snapshot = state
+
+        do {
+            let updates: AsyncThrowingStream<WebDAVClient.SearchUpdate, Error>
+            if let index, state.hasLocalIndex {
+                updates = try await index.refresh(using: client, under: directory, force: force)
             } else {
-                snapshot = Snapshot(query: request, loading: false, failure: error.localizedDescription)
+                // 只有逐词在线匹配才要等输入停顿。索引核对可以在输入时立即开始。
+                try await Task.sleep(for: .milliseconds(200))
+                updates = client.searchOnline(request.text, under: directory)
             }
+            for try await update in updates {
+                if let index, let lastSeen = revision,
+                   let matches = try await index.search(request.text, under: directory, after: lastSeen) {
+                    state.result = matches.result
+                    revision = matches.revision
+                }
+                guard isCurrent(request) else { return }
+                switch update {
+                case .progress(let progress):
+                    state.progress = progress
+                    if let online = progress.onlineResults { state.result = online }
+                    snapshot = state
+                    // 流只保留最新事件。短暂合并界面更新仍会处理最后一次入库，
+                    // 即使其他目录随后卡在网络上。
+                    try await Task.sleep(for: .milliseconds(120))
+                case .finished(let result):
+                    state.loading = false
+                    state.progress = nil
+                    if state.hasLocalIndex { state.result.unreadableFolders = result.unreadableFolders }
+                    else { state.result = result }
+                    finishedRefreshID = request.refreshID
+                    snapshot = state
+                }
+            }
+        } catch {
+            guard isCurrent(request) else { return }
+            finishedRefreshID = request.refreshID
+            state.loading = false
+            state.progress = nil
+            state.failure = error.localizedDescription
+            switch error as? WebDAVFailure {
+            case .login?, .permission?, .missing?:
+                state.result = .init()
+                state.hasLocalIndex = false
+            default: break
+            }
+            snapshot = state
         }
     }
+
+    private func isCurrent(_ request: Query) -> Bool { !Task.isCancelled && query == request }
 }
