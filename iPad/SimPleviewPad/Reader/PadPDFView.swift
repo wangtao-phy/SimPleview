@@ -16,18 +16,18 @@ struct PadPDFView: UIViewControllerRepresentable {
         view.document = session.document
         session.pdfView = view
         context.coordinator.observe(view)
-        return PDFReaderController(pdfView: view, session: session)
+        return PDFReaderController(session: session, pdfView: view)
     }
     func updateUIViewController(_ controller: PDFReaderController, context: Context) {
-        if controller.pdfView.document !== session.document { controller.pdfView.document = session.document }
+        if controller.pdfView?.document !== session.document { controller.pdfView?.document = session.document }
         controller.update()
         context.coordinator.requestUpdate()
     }
     static func dismantleUIViewController(_ controller: PDFReaderController, coordinator: Coordinator) {
         controller.stop()
         coordinator.stop()
-        controller.pdfView.pageOverlayViewProvider = nil
-        controller.pdfView.document = nil
+        controller.pdfView?.pageOverlayViewProvider = nil
+        controller.pdfView?.document = nil
     }
 
     // PDFKit 的覆盖视图回调来自 UI 线程，但 SDK 协议尚未标注 MainActor。
@@ -70,6 +70,7 @@ struct PadPDFView: UIViewControllerRepresentable {
         }()
         private var writingEnabled = false
         private var pendingUpdate: Task<Void, Never>?
+        private var needsControlsUpdate = false
         private var synchronizingControls = false
         private weak var pickerCanvas: PKCanvasView?
         private var applyingSessionDrawing = false
@@ -82,7 +83,7 @@ struct PadPDFView: UIViewControllerRepresentable {
             selectedToolIdentifier = picker.selectedToolItemIdentifier
             picker.addObserver(self)
         }
-        func observe(_ view: PDFView) {
+        func observe(_ view: ReadingPDFView) {
             session.drawingDidChange = { [weak self] page, drawing in
                 guard let self, let canvas = self.canvases[ObjectIdentifier(page)]?.1 else { return }
                 self.applySessionDrawing(drawing, to: canvas)
@@ -95,9 +96,12 @@ struct PadPDFView: UIViewControllerRepresentable {
                     MainActor.assumeIsolated {
                         guard let self, let view else { return }
                         if name == .PDFViewPageChanged, let page = view.currentPage, let document = view.document {
-                            self.session.pageIndex = document.index(for: page)
+                            let index = document.index(for: page)
+                            if !view.isLayingOutPage, (0..<document.pageCount).contains(index), self.session.pageIndex != index {
+                                self.session.pageIndex = index
+                            }
                             self.requestUpdate()
-                        } else { self.updateLayouts() }
+                        } else { self.requestViewportUpdate() }
                     }
                 })
             }
@@ -113,8 +117,9 @@ struct PadPDFView: UIViewControllerRepresentable {
                     scroll.panGestureRecognizer.addTarget(self, action: #selector(handlePagePull(_:)))
                     scrollObservation = scroll.observe(\.contentOffset) { [weak self] scroll, _ in
                         MainActor.assumeIsolated {
-                            self?.updateLayouts()
-                            self?.updatePagePull(scroll)
+                            guard let self else { return }
+                            self.requestViewportUpdate()
+                            if self.session.isNotebook { self.updatePagePull(scroll) }
                         }
                     }
                     break
@@ -241,14 +246,18 @@ struct PadPDFView: UIViewControllerRepresentable {
         func updateLayouts() {
             for (_, canvas) in canvases.values { (canvas.superview as? PageInkOverlay)?.updateViewport() }
         }
+
         private func applySessionDrawing(_ drawing: PKDrawing, to canvas: PKCanvasView) {
             let current = canvas.drawing
+            let overlay = canvas.superview as? PageInkOverlay
+            overlay?.hasInk = !drawing.strokes.isEmpty
+            // setDrawing 会同步更新 PencilKit 瓦片。只在加载或实际改笔迹时调用，
+            // 空画布也不能因为 PKDrawing 的内部编辑状态不同而重新绘制。
             guard !current.strokes.isEmpty || !drawing.strokes.isEmpty, current != drawing else { return }
-            // PencilKit 可在赋值时同步回调；恢复已有笔迹不属于一次编辑。
             applyingSessionDrawing = true
             defer { applyingSessionDrawing = false }
             canvas.drawing = drawing
-            (canvas.superview as? PageInkOverlay)?.transformView.refreshSelection()
+            overlay?.transformView.refreshSelection()
         }
 
         func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
@@ -312,6 +321,7 @@ struct PadPDFView: UIViewControllerRepresentable {
                 clearInkSelection()
             }
             finishDrawing(canvas)
+            if pickerCanvas === canvas { hidePicker() }
             picker.removeObserver(canvas)
             canvas.delegate = nil
             if session.canvas === canvas { session.canvas = nil }
@@ -335,19 +345,22 @@ struct PadPDFView: UIViewControllerRepresentable {
             }
             if canvas.isUserInteractionEnabled != enabled { canvas.isUserInteractionEnabled = enabled }
             if canvas.isHidden == session.annotationsVisible { canvas.isHidden = !session.annotationsVisible }
-            if !enabled, canvas.isFirstResponder {
-                picker.setVisible(false, forFirstResponder: canvas)
-                canvas.resignFirstResponder()
-            }
         }
         func requestUpdate() {
+            needsControlsUpdate = true
+            requestViewportUpdate()
+        }
+
+        private func requestViewportUpdate() {
             guard pendingUpdate == nil else { return }
-            // PDFKit 会在布局覆盖视图时同步回调。等它完成当前布局，再切换书写
-            // 手势和第一响应者，否则工具面板有机会在同一轮布局中被反复激活。
+            // 合并同一轮 PDFKit 布局、可见页和滚动回调。仅滚动时不切换焦点或手势。
             pendingUpdate = Task { @MainActor [weak self] in
                 guard let self, !Task.isCancelled else { return }
-                defer { self.pendingUpdate = nil }
-                self.update()
+                self.pendingUpdate = nil
+                if self.needsControlsUpdate {
+                    self.needsControlsUpdate = false
+                    self.update()
+                } else { self.updateLayouts() }
             }
         }
 
@@ -359,16 +372,15 @@ struct PadPDFView: UIViewControllerRepresentable {
             let writingChanged = enabled != writingEnabled
             writingEnabled = enabled
             if writingChanged && !enabled {
-                pickerCanvas = nil
                 // 退出书写可能先于 didEndUsingTool，此时收取仍在进行的一笔。
                 if let canvas = session.canvas { finishDrawing(canvas) }
+                hidePicker()
             }
             if !session.adjustingInk || !session.annotationsVisible {
                 selectedOverlay?.transformView.reset()
                 selectedOverlay = nil
                 if session.adjustingInk { session.adjustingInk = false }
             }
-            updateLayouts()
             if visibility != session.annotationsVisible, let doc = session.document {
                 let visible = session.annotationsVisible
                 visibility = visible
@@ -382,6 +394,7 @@ struct PadPDFView: UIViewControllerRepresentable {
             for (_, canvas) in canvases.values {
                 configure(canvas)
             }
+            updateLayouts()
             // 退出书写时先归还画布焦点，再把触摸交回 PDFKit 选字手势。
             if view.isInMarkupMode != enabled { view.isInMarkupMode = enabled }
             if !session.isUsingTool, !session.adjustingInk, let page = view.currentPage,
@@ -397,6 +410,13 @@ struct PadPDFView: UIViewControllerRepresentable {
             pickerCanvas = canvas
             picker.setVisible(true, forFirstResponder: canvas)
             canvas.becomeFirstResponder()
+        }
+
+        private func hidePicker() {
+            guard let canvas = pickerCanvas else { return }
+            pickerCanvas = nil
+            picker.setVisible(false, forFirstResponder: canvas)
+            if canvas.isFirstResponder { canvas.resignFirstResponder() }
         }
 
         func toolPickerSelectedToolItemDidChange(_ toolPicker: PKToolPicker) {
@@ -445,9 +465,10 @@ struct PadPDFView: UIViewControllerRepresentable {
         func stop() {
             pendingUpdate?.cancel()
             pendingUpdate = nil
+            needsControlsUpdate = false
             selectedOverlay?.transformView.reset()
             selectedOverlay = nil
-            if session.adjustingInk { session.adjustingInk = false }
+            session.adjustingInk = false
             annotationTap.view?.removeGestureRecognizer(annotationTap)
             inkPress.view?.removeGestureRecognizer(inkPress)
             dismissInk.view?.removeGestureRecognizer(dismissInk)
@@ -462,6 +483,7 @@ struct PadPDFView: UIViewControllerRepresentable {
                 finishDrawing(canvas)
                 picker.removeObserver(canvas); canvas.delegate = nil
             }
+            hidePicker()
             session.drawingDidChange = nil
             canvases.removeAll()
             session.canvas = nil
@@ -477,6 +499,7 @@ struct PadPDFView: UIViewControllerRepresentable {
 @MainActor final class PageInkOverlay: UIView {
     let canvas = NotebookCanvasView()
     let transformView = InkTransformView()
+    var hasInk = false
     private let pageSize: CGSize
     private var updating = false
     init(pageSize: CGSize) {
@@ -505,19 +528,26 @@ struct PadPDFView: UIViewControllerRepresentable {
     override func didMoveToWindow() { super.didMoveToWindow(); updateViewport() }
 
     func updateViewport() {
-        guard !updating, let window, bounds.width > 0, bounds.height > 0 else { return }
+        guard !updating, !canvas.isHidden, hasInk || canvas.isUserInteractionEnabled,
+              let window, bounds.width > 0, bounds.height > 0 else { return }
         let unit = convert(CGRect(x: 0, y: 0, width: 1, height: 1), to: window)
-        let scale = max(unit.width, unit.height)
+        let scale = (max(unit.width, unit.height) * 100_000).rounded() / 100_000
         guard scale.isFinite, scale > 0 else { return }
         let visible = bounds.intersection(convert(window.bounds, from: window))
         guard !visible.isNull, !visible.isEmpty else { return }
+        // 视口边缘按 128 屏幕点对齐。滚动只移动外层 PDF 页，跨过分段边界时
+        // 才调整 PencilKit 纹理尺寸，额外绘制范围仍小于每侧 128 点。
+        let step = 128 / scale
+        let left = floor(visible.minX / step) * step, top = floor(visible.minY / step) * step
+        let right = ceil(visible.maxX / step) * step, bottom = ceil(visible.maxY / step) * step
+        let viewport = bounds.intersection(CGRect(x: left, y: top, width: right - left, height: bottom - top))
         updating = true
         defer { updating = false }
         if canvas.contentScaleFactor != window.screen.scale { canvas.contentScaleFactor = window.screen.scale }
         // 画布只覆盖当前窗口内的页片段，放大时不分配整页巨幅纹理。
         // contentOffset 把此视口映射回原始笔迹坐标，翻页/缩放不修改 PKDrawing。
-        let size = CGSize(width: visible.width * scale, height: visible.height * scale)
-        let offset = CGPoint(x: visible.minX * scale, y: visible.minY * scale)
+        let size = CGSize(width: viewport.width * scale, height: viewport.height * scale)
+        let offset = CGPoint(x: viewport.minX * scale, y: viewport.minY * scale)
         let transform = CGAffineTransform(scaleX: 1 / scale, y: 1 / scale)
         if canvas.transform != transform { canvas.transform = transform }
         if canvas.bounds.size != size { canvas.bounds.size = size }
@@ -527,11 +557,14 @@ struct PadPDFView: UIViewControllerRepresentable {
         if abs(canvas.zoomScale - scale) > 0.0001 { canvas.setZoomScale(scale, animated: false) }
         let contentSize = CGSize(width: pageSize.width * scale, height: pageSize.height * scale)
         if canvas.contentSize != contentSize { canvas.contentSize = contentSize }
-        if canvas.contentOffset != offset { canvas.setContentOffset(offset, animated: false) }
+        let halfPixel = 0.5 / canvas.contentScaleFactor + 0.0001
+        if abs(canvas.contentOffset.x - offset.x) > halfPixel || abs(canvas.contentOffset.y - offset.y) > halfPixel {
+            canvas.setContentOffset(offset, animated: false)
+        }
         // UIScrollView 会把偏移量对齐到像素。补偿该舍入，避免非整数倍率下
         // 笔迹相对 PDF 内容产生小幅位移；不通过移动原始笔迹来修正显示误差。
-        let center = CGPoint(x: visible.midX + (canvas.contentOffset.x - offset.x) / scale,
-                             y: visible.midY + (canvas.contentOffset.y - offset.y) / scale)
+        let center = CGPoint(x: viewport.midX + (canvas.contentOffset.x - offset.x) / scale,
+                             y: viewport.midY + (canvas.contentOffset.y - offset.y) / scale)
         if canvas.center != center { canvas.center = center }
     }
 }

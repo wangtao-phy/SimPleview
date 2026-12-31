@@ -7,7 +7,12 @@ actor WebDAVIndex {
     private let file: URL
     private var database: Database?
     private var discarded = false
-    private var refreshes: [String: Task<WebDAVClient.SearchResults, Error>] = [:]
+    private struct Refresh {
+        let task: Task<WebDAVClient.SearchResults, Error>
+        var latest: WebDAVClient.SearchProgress?
+        var listeners: [AsyncStream<WebDAVClient.SearchProgress>.Continuation] = []
+    }
+    private var refreshes: [String: Refresh] = [:]
 
     init(id: UUID, cacheDirectory: URL = .cachesDirectory) {
         file = cacheDirectory.appending(path: "WebDAV", directoryHint: .isDirectory)
@@ -16,23 +21,49 @@ actor WebDAVIndex {
 
     func discard() {
         discarded = true
-        for refresh in refreshes.values { refresh.cancel() }
+        for refresh in refreshes.values { refresh.task.cancel() }
         refreshes.removeAll()
         database = nil
         try? FileManager.default.removeItem(at: file)
     }
 
     /// 搜索词只用于查询 SQLite；同一目录正在核对时，后续搜索继续等待同一任务。
-    func refresh(using client: WebDAVClient, under directory: URL, force: Bool) async throws -> WebDAVClient.SearchResults {
+    func refresh(using client: WebDAVClient, under directory: URL, force: Bool,
+                 progress: AsyncStream<WebDAVClient.SearchProgress>.Continuation) async throws -> WebDAVClient.SearchResults {
         try Task.checkCancellation()
         guard !discarded else { throw CancellationError() }
         let key = try WebDAVPath.directoryKey(directory)
-        if let refresh = refreshes[key] { return try await refresh.value }
-        if !force, try isFresh(directory) { return .init() }
-        let refresh = Task { try await client.refreshIndex(under: directory, index: self, force: force) }
+        let task: Task<WebDAVClient.SearchResults, Error>
+        if let refresh = refreshes[key] {
+            task = refresh.task
+            if let latest = refresh.latest { progress.yield(latest) }
+        } else {
+            if !force, try isFresh(directory) { return .init() }
+            task = Task {
+                defer { refreshes[key] = nil }
+                return try await client.refreshIndex(under: directory, index: self, force: force) { update in
+                    await self.report(update, at: key)
+                }
+            }
+            refreshes[key] = Refresh(task: task)
+        }
+        refreshes[key]?.listeners.append(progress)
+        // 更换关键词只结束当前观察，正在建立的目录索引仍供下一次搜索复用。
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            progress.finish()
+        }
+    }
+
+    private func report(_ progress: WebDAVClient.SearchProgress, at key: String) {
+        guard var refresh = refreshes[key] else { return }
+        refresh.latest = progress
+        refresh.listeners = refresh.listeners.filter { listener in
+            if case .terminated = listener.yield(progress) { return false }
+            return true
+        }
         refreshes[key] = refresh
-        defer { refreshes[key] = nil }
-        return try await refresh.value
     }
 
     func isFresh(_ directory: URL) throws -> Bool {

@@ -1,10 +1,11 @@
 import PDFKit
 import UIKit
 
-/// 仅替换 PDF 正文的选字菜单，不修改搜索框、聊天输入框等控件的编辑菜单。
+/// 仅替换 PDF 正文的选字菜单，其他输入控件沿用系统编辑菜单。
 // UIKit 在主线程调用菜单委托；SDK 的 Objective-C 协议尚未标注 MainActor。
 @MainActor final class ReadingPDFView: PDFView, @preconcurrency UIEditMenuInteractionDelegate {
     weak var session: NotebookSession?
+    var isLayingOutPage = false
     private lazy var annotationMenu = UIEditMenuInteraction(delegate: self)
     private var annotationActions: [UIMenuElement] = []
     private var annotationRect = CGRect.zero

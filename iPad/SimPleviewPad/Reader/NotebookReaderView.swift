@@ -14,7 +14,9 @@ struct PDFExportFile: FileDocument {
 struct NotebookReaderView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var session: NotebookSession
+    @AppStorage("padPDFReadingBackground") private var readingBackground = PDFReadingBackground.original
     @State private var pages = false
     @State private var jumping = false
     @State private var pageNumber = ""
@@ -34,12 +36,25 @@ struct NotebookReaderView: View {
     }
     var body: some View {
         Group {
-            if let renderer = session.softwareRenderer, session.document != nil {
-                SoftwarePDFView(session: session, renderer: renderer).ignoresSafeArea(.container)
-            }
-            else if session.document != nil { PadPDFView(session: session).ignoresSafeArea(.container) }
-            else if session.openingFailure == nil { ProgressView("正在打开 PDF…") }
-            else {
+            if session.document != nil, session.isNotebook {
+                pdfSurface.ignoresSafeArea(.container)
+            } else if session.document != nil {
+                // 整个阅读画面合成一次，正文、扫描图和卷页纹理使用相同颜色。
+                // 系统界面继续沿用当前主题，颜色设置只影响 PDF 的显示。
+                pdfSurface
+                    .environment(\.colorScheme, readingBackground == .black ? .light : colorScheme)
+                    .overlay {
+                        if readingBackground == .black {
+                            Color.white.blendMode(.difference)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
+                    .compositingGroup()
+                    .colorMultiply(readingBackground.tint)
+                    .ignoresSafeArea(.container)
+            } else if session.openingFailure == nil {
+                ProgressView("正在打开 PDF…")
+            } else {
                 ContentUnavailableView {
                     Label("暂时无法打开", systemImage: "doc.badge.ellipsis")
                 } description: {
@@ -57,7 +72,8 @@ struct NotebookReaderView: View {
         // 不给正文添加点击手势，避免与 PencilKit、选字及文内链接争夺触摸。
         .overlay(alignment: .top) {
             ViewThatFits(in: .horizontal) {
-                navigationControls(expanded: true).padding(8)
+                navigationControls(expanded: true).padding(.horizontal, cornerClearance).padding(8)
+                navigationControls(expanded: false).padding(.horizontal, cornerClearance).padding(8)
                 navigationControls(expanded: false).padding(8)
             }
         }
@@ -69,7 +85,7 @@ struct NotebookReaderView: View {
                 .font(.caption).modifier(ReaderFloatingControls()).padding(8)
             } else { annotationControls.padding(8) }
         }
-        .overlay(alignment: .bottomTrailing) { pageControls.padding(8) }
+        .overlay(alignment: .bottomTrailing) { pageControls.padding(.trailing, cornerClearance).padding(8) }
         .overlay(alignment: .bottom) {
             if case .blocked = session.webDAVStatus {
                 Text("已保存到本机 · WebDAV 待处理")
@@ -122,6 +138,21 @@ struct NotebookReaderView: View {
             export = nil
         }
     }
+    @ViewBuilder private var pdfSurface: some View {
+        if let renderer = session.softwareRenderer {
+            if session.pageTurning == .curl {
+                SoftwarePDFBook(session: session)
+            } else {
+                SoftwarePDFView(session: session, renderer: renderer)
+            }
+        } else {
+            PadPDFView(session: session)
+        }
+    }
+
+    // 卷页时给纸角留出手指落点，连续阅读仍用原来的控件位置。
+    private var cornerClearance: CGFloat { session.pageTurning == .curl ? 54 : 0 }
+
     private func navigationControls(expanded: Bool) -> some View {
         HStack(alignment: .top) {
             Button(session.webDAV == nil ? "书架" : "返回 WebDAV", systemImage: "chevron.backward") {
@@ -137,20 +168,9 @@ struct NotebookReaderView: View {
                 Menu {
                     Picker("翻页效果", selection: $session.pageTurning) {
                         ForEach(PageTurning.allCases) { Text($0.title).tag($0) }
-                    }.disabled(session.isUsingTool || session.adjustingInk || session.isReadOnly)
+                    }.disabled(session.isUsingTool || session.adjustingInk)
                 } label: {
                     Label("翻页效果", systemImage: session.pageTurning == .curl ? "book" : "arrow.up.and.down")
-                }
-                if session.webDAV == nil {
-                    Button {
-                        Task { await session.save() }
-                    } label: {
-                        Label("保存", systemImage: session.isSaving ? "arrow.trianglehead.2.clockwise"
-                              : session.dirty ? "square.and.arrow.down" : "checkmark.circle")
-                    }
-                    .disabled(session.document == nil || session.isSaving || session.isReadOnly)
-                    .accessibilityValue(saveStatus)
-                    .help("将修改写入文件")
                 }
                 if expanded {
                     Menu { exportOptions } label: { Label("导出", systemImage: "square.and.arrow.up") }
@@ -158,7 +178,17 @@ struct NotebookReaderView: View {
                 }
                 Menu {
                     Text(session.title)
-                    Picker("新页纸张", selection: $session.paper) { ForEach(NotebookPaper.allCases) { Text($0.rawValue).tag($0) } }.disabled(session.isReadOnly)
+                    if session.isNotebook {
+                        Picker("新页纸张", selection: $session.newPagePaper) {
+                            Text("默认纸样").tag(nil as NotebookPaper?)
+                            ForEach(NotebookPaper.allCases) { Text($0.rawValue).tag(Optional($0)) }
+                        }
+                        .disabled(session.isReadOnly)
+                    } else {
+                        Picker("阅读背景", selection: $readingBackground) {
+                            ForEach(PDFReadingBackground.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }
+                    }
                     if session.webDAV != nil {
                         if let status = webDAVStatusText { Text(status) }
                         if session.canSyncWebDAV {
@@ -167,6 +197,9 @@ struct NotebookReaderView: View {
                             }
                             .disabled(session.isSaving)
                         }
+                    } else if session.dirty {
+                        Button("保存", systemImage: "square.and.arrow.down") { Task { await session.save() } }
+                            .disabled(session.isSaving || session.isReadOnly)
                     }
                     Button("添加页面", systemImage: "doc.badge.plus") { session.insertPage() }.disabled(session.isReadOnly)
                     Button("复制当前页", systemImage: "plus.square.on.square") { session.duplicatePage() }.disabled(session.isReadOnly)
@@ -180,11 +213,6 @@ struct NotebookReaderView: View {
             }
             .modifier(ReaderFloatingControls())
         }
-    }
-
-    private var saveStatus: String {
-        if session.isSaving { return "保存中" }
-        return session.dirty ? "待保存" : "已保存"
     }
 
     private var webDAVStatusText: String? {
@@ -227,13 +255,15 @@ struct NotebookReaderView: View {
 
     private var pageControls: some View {
         HStack(spacing: 0) {
-            Button("\(session.pageIndex+1) / \(session.document?.pageCount ?? 0)") {
+            let pagePosition = "\(session.pageIndex + 1) / \(session.document?.pageCount ?? 0)"
+            Button(pagePosition) {
                 pageNumber = String(session.pageIndex+1)
                 jumping = true
             }
             .monospacedDigit()
             .disabled(session.document == nil)
             .accessibilityLabel("跳转页面")
+            .accessibilityValue(pagePosition)
 
         }
         .modifier(ReaderFloatingControls())
@@ -263,6 +293,21 @@ struct NotebookReaderView: View {
         guard identifier != .invalid else { return }
         UIApplication.shared.endBackgroundTask(identifier)
         identifier = .invalid
+    }
+}
+
+private enum PDFReadingBackground: String, CaseIterable {
+    case original = "原色"
+    case green = "护眼绿"
+    case yellow = "护眼黄"
+    case black = "深黑色"
+
+    var tint: Color {
+        switch self {
+        case .original, .black: .white
+        case .green: Color(red: 0.78, green: 0.93, blue: 0.8)
+        case .yellow: Color(red: 0.96, green: 0.90, blue: 0.75)
+        }
     }
 }
 

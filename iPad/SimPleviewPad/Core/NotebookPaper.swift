@@ -9,6 +9,10 @@ enum NotebookPaper: String, CaseIterable, Identifiable {
 
     /// 用 PDF 绘图指令生成纸张，背景不占用整页位图。
     func page(size: CGSize = CGSize(width: 595, height: 842)) throws -> PDFPage {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0,
+              size.width <= 14_400, size.height <= 14_400 else {
+            throw PadError.message("无法按当前页面尺寸创建纸张。")
+        }
         let data = NSMutableData()
         var box = CGRect(origin: .zero, size: size)
         guard let consumer = CGDataConsumer(data: data), let context = CGContext(consumer: consumer, mediaBox: &box, nil) else {

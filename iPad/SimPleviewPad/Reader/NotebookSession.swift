@@ -33,7 +33,7 @@ final class NotebookSession: ObservableObject {
     }
     @Published var annotationsVisible = true
     @Published var fingerDrawing = false
-    @Published var paper = NotebookPaper.blank
+    @Published var newPagePaper: NotebookPaper?
     weak var pdfView: PDFView?
     private(set) var softwareRenderer: SoftwarePageRenderer?
     var isReadOnly: Bool { readOnlyMessage != nil }
@@ -48,7 +48,8 @@ final class NotebookSession: ObservableObject {
     var canSyncWebDAV: Bool { !hasSeparateRecovery && (dirty || webDAVStatus != .synced) }
     var canvas: PKCanvasView?
     @Published var isUsingTool = false
-    private(set) var isNotebook = false
+    private var notebookPaper: NotebookPaper?
+    var isNotebook: Bool { notebookPaper != nil }
     @Published private(set) var canUndo = false
     @Published private(set) var canRedo = false
     lazy var editingUndoManager = NotebookUndoManager(session: self)
@@ -118,10 +119,7 @@ final class NotebookSession: ObservableObject {
             let prepared = try await storage.prepareForOpening(data, editable: nativeRendering)
             try Task.checkCancellation()
             guard !isClosed else { return }
-            if let savedPaper = prepared.paper {
-                paper = savedPaper
-                isNotebook = true
-            }
+            notebookPaper = prepared.paper
             drawings = prepared.drawings
             if drawings.isEmpty {
                 background = data
@@ -147,7 +145,7 @@ final class NotebookSession: ObservableObject {
     func update(_ drawing: PKDrawing, on page: PDFPage) {
         guard !isReadOnly, let document, page.document === document else { return }
         let previous = self.drawing(for: page)
-        // PencilKit 会为相同的空白生成不同的内部编辑状态。
+        // PencilKit 的空绘图也可能带有不同的编辑状态；空白页之间没有笔迹修改。
         guard !previous.strokes.isEmpty || !drawing.strokes.isEmpty, previous != drawing else { return }
         applyDrawing(drawing, on: page)
         // 历史快照含有 PencilKit 的旧编辑状态。直接赋回画布虽然会暂时清除
@@ -295,22 +293,26 @@ final class NotebookSession: ObservableObject {
 
     func go(to index: Int) {
         guard let document, let page = document.page(at: index) else { return }
-        pageIndex = index; pdfView?.go(to: page)
+        if pageIndex != index { pageIndex = index }
+        if pdfView?.displayMode == .singlePageContinuous { pdfView?.go(to: page) }
     }
     func insertPage() {
-        guard !isReadOnly, let document else { return }
-        do {
-            let page = try paper.page(), index = min(pageIndex+1, document.pageCount)
-            insert(page, drawing: PKDrawing(), at: index)
-        } catch { self.error = error.localizedDescription }
+        guard !isReadOnly, let document, let currentPage = document.page(at: pageIndex) else { return }
+        let paper = isNotebook ? newPagePaper ?? notebookPaper ?? .blank : .blank
+        insertPaper(paper, matching: currentPage, at: min(pageIndex + 1, document.pageCount))
     }
-    /// 只延续笔记本末页的矢量底纸。笔迹保存在独立 PKDrawing 中，文字笔记等
-    /// PDF 标注也一并清除；因此混用米黄、方格等纸张时仍保持当前页的真实样式。
+
+    /// 有明确纸样时生成新的矢量底纸，否则延续末页的原有样式。
     func appendBlankPage(after lastPage: PDFPage) {
         guard !isReadOnly, isNotebook, !isClosed, !isUsingTool, let document,
               document.page(at: document.pageCount - 1) === lastPage else { return }
-        // 通过独立的单页 PDF 恢复底纸，清理副本标注时不触碰原页。
-        // 保留矢量内容，不截图或复制原生笔迹。
+        let index = document.pageCount
+        if let newPagePaper {
+            insertPaper(newPagePaper, matching: lastPage, at: index)
+            return
+        }
+
+        // 单页副本保留旧笔记的混合纸样；移除批注时不接触原页。
         guard let data = lastPage.dataRepresentation,
               let copy = PDFDocument(data: data), let page = copy.page(at: 0) else {
             error = "无法创建空白页面。"
@@ -318,8 +320,15 @@ final class NotebookSession: ObservableObject {
         }
         defer { withExtendedLifetime(copy) {} }
         for annotation in page.annotations { page.removeAnnotation(annotation) }
-        let index = document.pageCount
-        insert(page, drawing: PKDrawing(), at: index)
+        insert(page, drawing: emptyDrawing, at: index)
+    }
+
+    private func insertPaper(_ paper: NotebookPaper, matching reference: PDFPage, at index: Int) {
+        do {
+            let page = try paper.page(size: reference.bounds(for: .cropBox).size)
+            page.rotation = reference.rotation
+            insert(page, drawing: emptyDrawing, at: index)
+        } catch { self.error = error.localizedDescription }
     }
 
     func duplicatePage() {

@@ -75,6 +75,13 @@ struct WebDAVClient: Sendable {
         var reachedResultLimit = false
     }
 
+    struct SearchProgress: Sendable {
+        let checkedFolders: Int
+        let discoveredFolders: Int
+        // 在线回退搜索直接带回结果；索引搜索从 SQLite 读取当前关键词的结果。
+        let onlineResults: SearchResults?
+    }
+
     struct DirectoryListing: Sendable {
         let entries: [WebDAVEntry]
         let hasUnavailableChildren: Bool
@@ -194,28 +201,29 @@ struct WebDAVClient: Sendable {
     }
 
     func search(_ text: String, under directory: URL, index: WebDAVIndex? = nil, force: Bool = false,
-                onProgress: @MainActor @Sendable (SearchResults) -> Void) async throws -> SearchResults {
+                progress: AsyncStream<SearchProgress>.Continuation) async throws -> SearchResults {
+        defer { progress.finish() }
         let terms = text.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !terms.isEmpty else { return SearchResults() }
         let directory = WebDAVPath.directory(directory)
-        if let index, let cached = try? await index.search(text, under: directory) {
-            if !force, (try? await index.isFresh(directory)) == true { return cached }
-            let progress = try await index.refresh(using: self, under: directory, force: force)
+        if let index {
+            let scan = try await index.refresh(using: self, under: directory, force: force, progress: progress)
             var result = try await index.search(text, under: directory)
-            result.scannedFolders = progress.scannedFolders
-            result.unreadableFolders = progress.unreadableFolders
+            result.scannedFolders = scan.scannedFolders
+            result.unreadableFolders = scan.unreadableFolders
             return result
         }
-        return try await scan(under: directory, terms: terms, index: nil, force: force, onProgress: onProgress)
+        return try await scan(under: directory, terms: terms, index: nil, force: force) { progress.yield($0) }
     }
 
-    func refreshIndex(under directory: URL, index: WebDAVIndex, force: Bool) async throws -> SearchResults {
+    func refreshIndex(under directory: URL, index: WebDAVIndex, force: Bool,
+                      onProgress: @Sendable (SearchProgress) async -> Void) async throws -> SearchResults {
         try await index.markStale(directory)
-        return try await scan(under: directory, terms: [], index: index, force: force) { _ in }
+        return try await scan(under: directory, terms: [], index: index, force: force, onProgress: onProgress)
     }
 
     private func scan(under directory: URL, terms: [String], index: WebDAVIndex?, force: Bool,
-                      onProgress: @MainActor @Sendable (SearchResults) -> Void) async throws -> SearchResults {
+                      onProgress: @Sendable (SearchProgress) async -> Void) async throws -> SearchResults {
         typealias PendingFolder = (url: URL, token: String?)
         typealias Scan = (url: URL, listing: Result<DirectoryListing, Error>, indexed: Bool)
         return try await withThrowingTaskGroup(of: Scan.self) { group in
@@ -224,6 +232,8 @@ struct WebDAVClient: Sendable {
             var cursor = 0, inFlight = 0
             var result = SearchResults()
             var indexedAll = index != nil
+            let clock = ContinuousClock()
+            var nextUpdate = clock.now
             while true {
                 try Task.checkCancellation()
                 while inFlight < Self.maxConcurrentRequests, cursor < queue.count {
@@ -246,7 +256,6 @@ struct WebDAVClient: Sendable {
                 inFlight -= 1
                 result.scannedFolders += 1
                 indexedAll = indexedAll && scan.indexed
-                let previousCount = result.entries.count
                 switch scan.listing {
                 case .success(let folder):
                     if folder.hasUnavailableChildren { result.unreadableFolders += 1 }
@@ -275,9 +284,11 @@ struct WebDAVClient: Sendable {
                     if result.scannedFolders == 1 { throw error }
                     result.unreadableFolders += 1
                 }
-                if index == nil, (result.scannedFolders == 1 || result.entries.count != previousCount
-                    || result.scannedFolders.isMultiple(of: 16)) {
-                    await onProgress(result)
+                if clock.now >= nextUpdate || result.scannedFolders == visited.count {
+                    nextUpdate = clock.now.advanced(by: .milliseconds(350))
+                    await onProgress(SearchProgress(checkedFolders: result.scannedFolders,
+                                                    discoveredFolders: visited.count,
+                                                    onlineResults: index == nil ? result : nil))
                 }
             }
             if let index {

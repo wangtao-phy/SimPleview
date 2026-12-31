@@ -52,6 +52,37 @@ struct SoftwarePDFView: View {
     }
 }
 
+/// 兼容阅读复用纸角手势，正文由后台位图渲染。
+struct SoftwarePDFBook: UIViewControllerRepresentable {
+    @ObservedObject var session: NotebookSession
+
+    func makeUIViewController(context: Context) -> PDFReaderController {
+        PDFReaderController(session: session)
+    }
+    func updateUIViewController(_ controller: PDFReaderController, context: Context) {
+        controller.update()
+    }
+    static func dismantleUIViewController(_ controller: PDFReaderController, coordinator: Void) {
+        controller.stop()
+    }
+}
+
+struct SoftwareBookPage: View {
+    let renderer: SoftwarePageRenderer
+    let index: Int
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            SoftwarePageView(renderer: renderer, index: index,
+                             dimension: Int(min(4096, max(size.width, size.height) * displayScale)))
+                .frame(width: size.width, height: size.height)
+                .id(index)
+        }
+    }
+}
+
 private struct SoftwarePageView: View {
     let renderer: SoftwarePageRenderer
     let index: Int

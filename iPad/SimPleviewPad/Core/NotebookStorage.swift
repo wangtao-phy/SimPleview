@@ -34,12 +34,15 @@ actor NotebookStorage {
     private let recoveryDirectory: URL?
     private let recoveryID = UUID().uuidString
     init(recoveryDirectory: URL? = nil) { self.recoveryDirectory = recoveryDirectory }
-    /// 缩略图和翻页预览使用临时位图；PDF 中的笔迹仍按矢量保存。
-    func pageImages(_ snapshot: PadSaveSnapshot, pages: [Int], maximumDimension: CGFloat) throws -> [Int: Data] {
+    /// 缩略图和卷页动画使用临时位图；PDF 中的笔迹仍按矢量保存。
+    func pageImages(_ snapshot: PadSaveSnapshot, pages: [Int], maximumDimension: CGFloat,
+                    showsAnnotations: Bool = true) throws -> [Int: Data] {
         guard maximumDimension.isFinite, maximumDimension >= 1, maximumDimension <= 4096 else {
             throw PadError.message("页面图像尺寸无效。")
         }
-        guard let document = PDFDocument(data: snapshot.background), pages.count <= 2 else { throw PadError.message("页面批次无效。") }
+        guard pages.count <= 3, let document = PDFDocument(data: snapshot.background) else {
+            throw PadError.message("页面批次无效。")
+        }
         var images: [Int: Data] = [:]
         for index in pages {
             try Task.checkCancellation()
@@ -53,9 +56,11 @@ actor NotebookStorage {
             let width = max(1,Int(size.width*scale)), height = max(1,Int(size.height*scale))
             guard let context = CGContext(data: nil, width: width,height: height,bitsPerComponent: 8,bytesPerRow: 0,space: CGColorSpaceCreateDeviceRGB(),bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw PadError.message("页面图像分配失败。") }
             context.setFillColor(CGColor(gray: 1,alpha: 1)); context.fill(CGRect(x:0,y:0,width:width,height:height))
-            context.concatenate(reference.getDrawingTransform(.cropBox,rect:CGRect(x:0,y:0,width:width,height:height),rotate:0,preserveAspectRatio:true))
-            page.draw(with: .cropBox, to: context)
-            if let drawing = snapshot.drawings[index] { VectorInk.draw(try VectorInk.shapes(from:drawing), pageBounds:bounds,in:context) }
+            PreviewPageDrawing.draw(page, reference: reference, crop: bounds, in: context,
+                                    showsAnnotations: showsAnnotations)
+            if showsAnnotations, let drawing = snapshot.drawings[index] {
+                VectorInk.draw(try VectorInk.shapes(from: drawing), pageBounds: bounds, in: context)
+            }
             guard let image = context.makeImage() else { throw PadError.message("页面渲染失败。") }
             let data = NSMutableData()
             guard let destination = CGImageDestinationCreateWithData(data,UTType.jpeg.identifier as CFString,1,nil) else { throw PadError.message("JPEG 编码失败。") }

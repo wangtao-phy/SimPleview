@@ -40,8 +40,7 @@ actor SoftwarePageRenderer {
         }
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         context.setFillColor(CGColor(gray: 1, alpha: 1)); context.fill(rect)
-        context.concatenate(reference.getDrawingTransform(.cropBox, rect: rect, rotate: 0, preserveAspectRatio: true))
-        page.draw(with: .cropBox, to: context)
+        PreviewPageDrawing.draw(page, reference: reference, crop: box, in: context)
         try Task.checkCancellation()
         // PNG 不引入 JPEG 的笔迹边缘压缩噪点；这只是临时显示缓存，不存入 PDF。
         let output = NSMutableData()

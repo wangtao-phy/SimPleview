@@ -167,6 +167,7 @@ private struct WebDAVFolderView: View {
         var loading = true
         var fromCache = false
         var failure: String?
+        var progress: WebDAVClient.SearchProgress?
     }
 
     private var query: Query {
@@ -181,10 +182,13 @@ private struct WebDAVFolderView: View {
             if state.loading {
                 if request.text.isEmpty {
                     ProgressView("正在读取目录…")
-                } else if result.scannedFolders == 0 {
-                    ProgressView(state.fromCache ? "正在核对服务器目录…" : "正在建立文件索引…")
+                } else if let progress = state.progress {
+                    ProgressView(value: Double(progress.checkedFolders), total: Double(progress.discoveredFolders)) {
+                        Text("已检查 \(progress.checkedFolders) / 已发现 \(progress.discoveredFolders) 个目录")
+                    }
+                    .progressViewStyle(.linear)
                 } else {
-                    ProgressView("正在更新索引，已检查 \(result.scannedFolders) 个目录")
+                    ProgressView(state.fromCache ? "正在核对服务器目录…" : "正在搜索目录…")
                 }
             }
             if let failure = state.failure, !state.fromCache {
@@ -281,23 +285,25 @@ private struct WebDAVFolderView: View {
                 // 输入停顿后才开始更新。关键词改变只取消这个结果视图，
                 // 同一目录已经开始的更新由索引接管。
                 try await Task.sleep(for: .milliseconds(350))
-                let localUpdates = index.map { index in
-                    Task { @MainActor in
-                        while !Task.isCancelled {
-                            do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                            guard let partial = try? await index.search(request.text, under: directory),
-                                  !Task.isCancelled, query == request else { return }
-                            if !partial.entries.isEmpty {
-                                snapshot = Snapshot(query: request, result: partial, fromCache: true)
-                            }
+                let searchIndex = cached == nil ? nil : index
+                let (updates, progress) = AsyncStream.makeStream(of: WebDAVClient.SearchProgress.self,
+                                                               bufferingPolicy: .bufferingNewest(1))
+                let displayProgress = Task { @MainActor in
+                    for await event in updates {
+                        let partial = if let online = event.onlineResults { online }
+                            else { try? await searchIndex?.search(request.text, under: directory) }
+                        guard !Task.isCancelled, query == request, var state = snapshot, state.loading else { return }
+                        state.progress = event
+                        if let partial {
+                            state.result = partial
+                            state.fromCache = event.onlineResults == nil && !partial.entries.isEmpty
                         }
+                        snapshot = state
                     }
                 }
-                defer { localUpdates?.cancel() }
-                result = try await client.search(request.text, under: directory, index: index, force: force) { progress in
-                    guard !Task.isCancelled, query == request else { return }
-                    snapshot = Snapshot(query: request, result: progress)
-                }
+                defer { displayProgress.cancel() }
+                result = try await client.search(request.text, under: directory, index: searchIndex, force: force,
+                                                 progress: progress)
             }
             guard !Task.isCancelled, query == request else { return }
             finishedRefreshID = request.refreshID
@@ -307,7 +313,8 @@ private struct WebDAVFolderView: View {
             finishedRefreshID = request.refreshID
             switch error as? WebDAVFailure {
             case .login?, .permission?, .missing?: cached = nil
-            default: break
+            default:
+                if let state = snapshot, state.fromCache { cached = state.result }
             }
             if let cached, !cached.entries.isEmpty {
                 snapshot = Snapshot(query: request, result: cached, loading: false,
