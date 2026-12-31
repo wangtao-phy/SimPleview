@@ -7,6 +7,18 @@ struct DocumentToolbarGroup: CustomizableToolbarContent {
     @ObservedObject var uiState: UIState
     @AppStorage(SlideshowPointerStyle.preferenceKey) private var slideshowPointer = SlideshowPointerStyle.off
     @State private var showsPointerOptions = false
+
+    private var signaturePresentation: Binding<Bool> {
+        Binding(get: { uiState.isShowingSignaturePopover }, set: { [weak uiState] presented in
+            guard let uiState, uiState.isShowingSignaturePopover != presented else { return }
+            // SwiftUI 会在布局时写回浮窗的显隐状态。下一轮再发布真实变化，
+            // 避免工具栏重建与浮窗关闭发生在同一轮视图更新中。
+            DispatchQueue.main.async { [weak uiState] in
+                guard let uiState, uiState.isShowingSignaturePopover != presented else { return }
+                uiState.isShowingSignaturePopover = presented
+            }
+        })
+    }
     
     var body: some CustomizableToolbarContent {
         // 独立原生手绘按钮（带滑块下拉）
@@ -24,7 +36,7 @@ struct DocumentToolbarGroup: CustomizableToolbarContent {
             }
             .help(state.L("Add Signature"))
             .disabled(state.fileURL == nil)
-            .popover(isPresented: $uiState.isShowingSignaturePopover, arrowEdge: .bottom) {
+            .popover(isPresented: signaturePresentation, arrowEdge: .top) {
                 SignaturePopoverView(state: state, uiState: uiState)
             }
         }

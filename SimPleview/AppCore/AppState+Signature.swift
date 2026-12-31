@@ -2,7 +2,6 @@ import SwiftUI
 import PDFKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
-import UniformTypeIdentifiers
 import Combine
 import os
 import Vision
@@ -11,11 +10,13 @@ extension AppState {
     
     // MARK: - Signature Feature
     
-    func processAndInsertSignature(imageURL: URL) {
-        guard let transparentCGImage = createTransparentSignature(from: imageURL) else { return }
-        
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, let page = self.pdfView.currentPage else { return }
+    func processAndInsertSignature(imageData: Data) {
+        guard let page = pdfView.currentPage,
+              let transparentCGImage = createTransparentSignature(from: imageData) else { return }
+
+        // 浮窗关闭后再更新 PDFKit；等待期间若换页或关闭文档，放弃本次放置。
+        DispatchQueue.main.async { [weak self, weak page] in
+            guard let self, let page, !self.isClosed, self.pdfView.currentPage === page else { return }
             
             let cgWidth = CGFloat(transparentCGImage.width)
             let cgHeight = CGFloat(transparentCGImage.height)
@@ -47,38 +48,19 @@ extension AppState {
             guard let (path, avgColor) = self.extractVectorPathAndColor(from: transparentCGImage) else { return }
             let annotation = VectorSignatureAnnotation(path: path, color: avgColor, bounds: bounds)
             
-            _ = self.annotationManager.applySignature(annotation: annotation, to: page, pdfView: self.pdfView) { index in
+            let inserted = self.annotationManager.applySignature(annotation: annotation, to: page, pdfView: self.pdfView) { index in
                 self.thumbnailManager.invalidateThumbnail(at: index)
             }
-            
-            DispatchQueue.main.async {
-                self.isDirty = true
-                self.annotationManager.objectWillChange.send()
-            }
+            guard inserted else { return }
+            self.isDirty = true
         }
     }
     
-    // [核心基础设施：签名专属文件夹管理]
-    func getSignatureDirectory() -> URL {
-        return DirectoryManager.shared.getDirectory(for: "signature")
-    }
-    
-    // 从外部导入一张新图片作为签名，保存到专属文件夹中
-    func importSignature(from url: URL) throws -> URL {
-        let signatureDir = getSignatureDirectory()
-        // 生成唯一安全的文件名以防重名覆盖
-        let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension
-        let newURL = signatureDir.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
-        
-        try FileManager.default.copyItem(at: url, to: newURL)
-        return newURL
-    }
-    
     #if os(macOS)
-    private func createTransparentSignature(from imageURL: URL) -> CGImage? {
+    private func createTransparentSignature(from imageData: Data) -> CGImage? {
         // [极重要修复]: 必须应用图片的 EXIF 方向信息！否则手机拍的签名会因为方向不对而被挤压变形，导致“极其模糊”。
         let options: [CIImageOption: Any] = [.applyOrientationProperty: true]
-        guard let ciImage = CIImage(contentsOf: imageURL, options: options) else { return nil }
+        guard let ciImage = CIImage(data: imageData, options: options) else { return nil }
         
         // 1. 获取灰度图（提取明暗信息）
         let monoFilter = CIFilter.photoEffectMono()

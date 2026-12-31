@@ -27,6 +27,7 @@ class UIState: ObservableObject {
     
     /// 控制签名浮窗的显示
     @Published var isShowingSignaturePopover: Bool = false
+    @Published var signatureLibraryIssue: String?
     
     // [教程注释：焦点触发器模式]
     // 在纯 SwiftUI 中控制键盘焦点的转移是一个痛点。

@@ -12,7 +12,9 @@ struct FileSettingsView: View {
     @AppStorage("imageExportScale") private var imageScale = 1.0
     @AppStorage("jpegExportQuality") private var quality = 0.8
     @AppStorage("flattenPDFExport") private var flatten = true
+    @ObservedObject private var signatureSettings = SignatureFolderSettings.shared
     @State private var selectedImageFormat = "All"
+    @State private var signaturePathError: String?
     private func LS(_ key: String) -> String { L.s(key, language) }
 
     var body: some View {
@@ -57,6 +59,21 @@ struct FileSettingsView: View {
                 Toggle(LS("Flatten PDF Export"), isOn: $flatten)
                 Text(LS("Export Defaults Help")).font(.caption).foregroundStyle(.secondary)
             }
+            Section(LS("Signatures")) {
+                LabeledContent(LS("Signature Save Location")) {
+                    HStack {
+                        Text(signatureSettings.folder.path)
+                            .lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                            .help(signatureSettings.folder.path)
+                        Button(LS("Change...")) { chooseSignatureFolder() }
+                        if !signatureSettings.isDefaultFolder {
+                            Button(LS("Use Default Folder")) { signatureSettings.restoreDefault() }
+                        }
+                    }
+                }
+                Text(LS("Signature Save Location Help")).font(.caption).foregroundStyle(.secondary)
+            }
             Section(LS("Default File Applications")) {
                 HStack {
                     Picker(LS("File Type:"), selection: $selectedImageFormat) {
@@ -68,7 +85,28 @@ struct FileSettingsView: View {
                 }
                 Text(LS("Default File Applications Help")).font(.caption).foregroundStyle(.secondary)
             }
-        }.formStyle(.grouped)
+        }
+        .formStyle(.grouped)
+        .alert(LS("Cannot Select Signature Folder"), isPresented: Binding(
+            get: { signaturePathError != nil }, set: { if !$0 { signaturePathError = nil } }
+        )) {
+            Button(LS("OK")) { signaturePathError = nil }
+        } message: { Text(signaturePathError ?? "") }
+    }
+
+    private func chooseSignatureFolder() {
+        let window = NSApp.keyWindow
+        guard NSApp.modalWindow == nil, window?.attachedSheet == nil else { return }
+        let panel = signatureSettings.makeFolderPicker(prompt: LS("Select"))
+        let complete: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            Task {
+                do { try await signatureSettings.setFolder(url) }
+                catch { signaturePathError = error.localizedDescription }
+            }
+        }
+        if let window { panel.beginSheetModal(for: window, completionHandler: complete) }
+        else { panel.begin(completionHandler: complete) }
     }
 
     private func setAsDefaultApplication() {

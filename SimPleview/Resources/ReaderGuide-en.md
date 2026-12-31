@@ -36,6 +36,8 @@
 
 **Sign.** Open the Signature menu and import a signature image. Click its thumbnail to place it in the visible area of the page, then select and drag to adjust it. The signature library stays on this Mac. To fix a signature to the page, export a flattened copy.
 
+**Signature location.** The default folder is `~/Documents/SimPleview/signature`. To see or change it, open Settings → Files → Signatures. The toolbar reads the selected folder and saves new imports there. Existing images stay in their original folder. If macOS blocks access, choose Authorize Signature Folder in the toolbar’s Signature menu and select that folder.
+
 ## Forms and text boxes
 
 **Fill forms.** Choose Form Filling from Form and Text Tools, then click a field and type. The app displays existing form fields and attempts to detect printed blanks. Leave the field or save to commit the change.

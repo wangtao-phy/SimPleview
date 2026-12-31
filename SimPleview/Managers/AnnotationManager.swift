@@ -299,8 +299,11 @@ final class AnnotationManager: ObservableObject {
         register(annotation, in: doc)
         
         onThumbnailUpdate(pageIndex)
-        pdfView?.setPlatformNeedsDisplay()
-        PlatformUtils.updateWindows()
+        if let pdfView {
+            // 签名只改变当前矩形。让 PDFView 刷新这一处并发布矢量快照，
+            // 避免同步重排窗口时，SwiftUI 在布局过程中收到标注状态更新。
+            pdfView.setNeedsDisplay(pdfView.convert(annotation.bounds, from: page).insetBy(dx: -10, dy: -10))
+        }
         return true
     }
     

@@ -1,81 +1,67 @@
+import AppKit
+import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
-import os
 
-#if os(macOS)
-import AppKit
-
-/// [教程注释：签名管理悬浮窗]
-/// 点击工具栏的签名图标后，弹出的管理面板。
-/// 动态扫描并展示专属文件夹下所有的历史签名，并提供导入新签名的入口。
 struct SignaturePopoverView: View {
     @ObservedObject var state: AppState
     @ObservedObject var uiState: UIState
-    
-    @State private var signatureURLs: [URL] = []
-    
-    // 两列网格布局，展示得紧凑美观
-    let columns = [
-        GridItem(.adaptive(minimum: 100, maximum: 120), spacing: 10)
-    ]
-    
+    @ObservedObject private var settings = SignatureFolderSettings.shared
+    @State private var signatures: [String] = []
+    @State private var isLoading = true
+    @State private var isInserting = false
+    @State private var accessError: String?
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 2)
+
     var body: some View {
         VStack(spacing: 0) {
-            // [顶部标题栏]
             HStack {
-                Text(state.L("Signatures"))
-                    .font(.headline)
-                    .foregroundColor(.primary)
+                Text(state.L("Signatures")).font(.headline)
                 Spacer()
-                
-                // 导入按钮
-                Button(action: importNewSignature) {
-                    Image(systemName: "plus")
-                        .font(.body.weight(.bold))
+                Button { selectSignature(folder: false) } label: {
+                    Image(systemName: "plus").font(.body.weight(.bold))
                 }
                 .buttonStyle(.plain)
                 .help(state.L("Import new signature"))
+                .accessibilityLabel(state.L("Import new signature"))
             }
             .padding(12)
             .background(Color.primary.opacity(0.05))
-            
+
             Divider()
-            
-            // [中央内容区：签名网格展示]
-            if signatureURLs.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "signature")
-                        .font(.system(size: 30))
-                        .foregroundColor(.secondary.opacity(0.5))
-                    Text(state.L("No signatures found"))
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    Text(state.L("Click + to import"))
-                        .font(.caption)
-                        .foregroundColor(.secondary.opacity(0.7))
+
+            if isLoading {
+                ProgressView().controlSize(.small).frame(height: 80)
+            } else if let accessError {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(state.L("Signature Folder Access Needed")).font(.callout)
+                    Text(accessError).font(.caption).foregroundStyle(.secondary)
+                    Button(state.L("Authorize Signature Folder…")) { selectSignature(folder: true) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+            } else if signatures.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "signature").font(.system(size: 30)).foregroundStyle(.secondary)
+                    Text(state.L("No signatures found")).font(.subheadline)
+                    Text(state.L("Click + to import")).font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
                 .padding(20)
             } else {
                 ScrollView {
                     LazyVGrid(columns: columns, spacing: 10) {
-                        ForEach(signatureURLs, id: \.self) { url in
-                            Button(action: {
-                                // 点击立刻插入到当前 PDF 中，并关闭面板
-                                state.processAndInsertSignature(imageURL: url)
-                                uiState.isShowingSignaturePopover = false
-                                if state.activeType != .none {
-                                    state.activeType = .none
-                                }
-                            }) {
-                                SignatureThumbnail(url: url)
+                        ForEach(signatures, id: \.self) { name in
+                            Button { insert(name) } label: {
+                                SignatureThumbnail(name: name, folder: settings.folder)
                             }
                             .buttonStyle(.plain)
-                            // 提供原生右键菜单用于删除
+                            .disabled(isInserting)
+                            .accessibilityLabel(state.L("Insert Signature"))
                             .contextMenu {
-                                Button(role: .destructive) {
-                                    deleteSignature(at: url)
-                                } label: {
+                                Button(role: .destructive) { deleteSignature(name) } label: {
                                     Label(state.L("Delete"), systemImage: "trash")
                                 }
                             }
@@ -83,104 +69,119 @@ struct SignaturePopoverView: View {
                     }
                     .padding(12)
                 }
-                .frame(maxHeight: 300) // 限制最大高度
+                .frame(height: min(300, CGFloat((signatures.count + 1) / 2) * 70 + 14))
+            }
+            if let issue = uiState.signatureLibraryIssue {
+                Text(issue)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
             }
         }
         .frame(width: 260)
-        .onAppear {
-            loadSignatures()
-        }
+        .task(id: settings.folder) { await loadSignatures() }
     }
-    
-    // [逻辑：从磁盘读取现存所有签名]
-    private func loadSignatures() {
-        let dir = state.getSignatureDirectory()
+
+    private func loadSignatures() async {
+        let folder = settings.folder
+        isLoading = true
+        accessError = nil
         do {
-            let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)
-            // 过滤出图片，并按创建时间倒序排列（最新的在前面）
-            self.signatureURLs = files.filter { url in
-                let ext = url.pathExtension.lowercased()
-                return ext == "png" || ext == "jpg" || ext == "jpeg"
-            }.sorted { u1, u2 in
-                let d1 = (try? u1.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date.distantPast
-                let d2 = (try? u2.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date.distantPast
-                return d1 > d2
-            }
+            let images = try await SignatureLibrary.shared.images(in: folder)
+            guard !Task.isCancelled, settings.folder == folder else { return }
+            signatures = images
         } catch {
-            Logger.view.error("\(error.localizedDescription)")
+            guard !Task.isCancelled, settings.folder == folder else { return }
+            signatures = []
+            accessError = error.localizedDescription
+        }
+        isLoading = false
+    }
+
+    private func insert(_ name: String) {
+        guard let page = state.pdfView.currentPage else { return }
+        let folder = settings.folder
+        isInserting = true
+        uiState.signatureLibraryIssue = nil
+        Task {
+            defer { isInserting = false }
+            do {
+                let data = try await SignatureLibrary.shared.imageData(name, in: folder)
+                // 读图时可能换页或切换签名目录。只向点击时的页面放置该签名。
+                guard !state.isClosed, state.pdfView.currentPage === page, settings.folder == folder else { return }
+                if state.activeType != .none { state.activeType = .none }
+                state.processAndInsertSignature(imageData: data)
+                uiState.isShowingSignaturePopover = false
+            } catch { uiState.signatureLibraryIssue = error.localizedDescription }
         }
     }
-    
-    // [逻辑：触发原生文件选择器，并将文件拷贝进沙盒]
-    private func importNewSignature() {
+
+    private func selectSignature(folder: Bool) {
         guard !state.isClosed, NSApp.modalWindow == nil else { return }
         if let panel = state.filePanel { panel.makeKeyAndOrderFront(nil); return }
         guard state.hostingWindow?.attachedSheet == nil else { return }
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image, .png, .jpeg]
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        
-        // 先收起悬浮窗，再展示所属文档的原生 sheet，不用提高窗口级别压住其它应用。
+        let destination = settings.folder
+        let panel = folder ? settings.makeFolderPicker(prompt: state.L("Select")) : NSOpenPanel()
+        if !folder {
+            panel.allowedContentTypes = [.image]
+            panel.allowsMultipleSelection = false
+        }
         uiState.isShowingSignaturePopover = false
+        uiState.signatureLibraryIssue = nil
         state.filePanel = panel
-        let completion: (NSApplication.ModalResponse) -> Void = { [weak state] response in
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak state, weak uiState, settings] response in
             state?.filePanel = nil
-            guard let state, !state.isClosed else { return }
-            if response == .OK, let url = panel.url {
+            guard let state, !state.isClosed, response == .OK, let url = panel.url else { return }
+            Task { [weak state, weak uiState] in
                 do {
-                    let _ = try state.importSignature(from: url)
-                } catch {
-                    state.documentManager.saveIssue = error.localizedDescription
-                    Logger.view.error("\(error.localizedDescription)")
+                    if folder { try await settings.setFolder(url) }
+                    else { try await SignatureLibrary.shared.importImage(from: url, into: destination) }
+                } catch SignatureLibrary.ImportError.unsupportedImage {
+                    uiState?.signatureLibraryIssue = state?.L("No usable signature images")
+                } catch { uiState?.signatureLibraryIssue = error.localizedDescription }
+                // 只重新打开当前文档的浮窗，后台标签页保持安静。
+                if let state, !state.isClosed, state.hostingWindow?.isKeyWindow == true {
+                    uiState?.isShowingSignaturePopover = true
                 }
             }
         }
-        if let window = state.hostingWindow, window.attachedSheet == nil {
-            panel.beginSheetModal(for: window, completionHandler: completion)
-        } else { panel.begin(completionHandler: completion) }
+        if let window = state.hostingWindow { panel.beginSheetModal(for: window, completionHandler: completion) }
+        else { panel.begin(completionHandler: completion) }
     }
-    
-    // [逻辑：从磁盘彻底删除某个签名]
-    private func deleteSignature(at url: URL) {
-        do {
-            try FileManager.default.removeItem(at: url)
-            // 简单粗暴的动画过滤更新
-            withAnimation {
-                signatureURLs.removeAll { $0 == url }
-            }
-        } catch {
-            Logger.view.error("\(error.localizedDescription)")
+
+    private func deleteSignature(_ name: String) {
+        let folder = settings.folder
+        Task {
+            do {
+                try await SignatureLibrary.shared.remove(name, from: folder)
+                guard settings.folder == folder else { return }
+                withAnimation { signatures.removeAll { $0 == name } }
+                uiState.signatureLibraryIssue = nil
+            } catch { uiState.signatureLibraryIssue = error.localizedDescription }
         }
     }
 }
 
-/// 辅助视图：渲染单个签名图片的缩略图，保证视觉统一
-struct SignatureThumbnail: View {
-    let url: URL
-    
+private struct SignatureThumbnail: View {
+    let name: String
+    let folder: SignatureFolder
+    @State private var thumbnail: CGImage?
+
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.primary.opacity(0.04))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(Color.primary.opacity(0.1), lineWidth: 1)
-                )
-            
-            if let nsImage = NSImage(contentsOf: url) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .scaledToFit()
-                    .padding(8)
+            RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04))
+            if let thumbnail {
+                Image(decorative: thumbnail, scale: 1).resizable().scaledToFit().padding(8)
             } else {
-                Image(systemName: "photo")
-                    .foregroundColor(.secondary)
+                Image(systemName: "photo").foregroundStyle(.secondary)
             }
         }
         .frame(height: 60)
-        .contentShape(Rectangle()) // 扩大点击热区
+        .contentShape(Rectangle())
+        .task(id: folder) {
+            let image = try? await SignatureLibrary.shared.thumbnail(name, in: folder)
+            if !Task.isCancelled { thumbnail = image }
+        }
     }
 }
-#endif
