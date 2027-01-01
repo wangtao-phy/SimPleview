@@ -100,6 +100,10 @@ actor DocumentCoverCache {
         _ = store(pdf, key: Self.remoteKey(document.url, connection: connection))
     }
 
+    func markOpened(_ url: URL, version: PadFileVersion) async {
+        await PadCoverFiles.shared.markOpened(Self.diskName(for: localDiskKey(url, version: version)))
+    }
+
     private func cachedCover(_ key: String) -> CGImage? {
         if let cached = memoryCover(key) { return cached.image }
         guard let image = diskCover(key) else { return nil }
@@ -110,7 +114,7 @@ actor DocumentCoverCache {
     private func diskCover(_ key: String) -> CGImage? {
         let file = PadCoverFiles.localCovers.appending(path: Self.diskName(for: key), directoryHint: .notDirectory)
         guard let values = try? file.resourceValues(forKeys: [.fileSizeKey]),
-              let size = values.fileSize, size <= 1024 * 1024,
+              let size = values.fileSize, size <= PadCoverFiles.maxFileBytes,
               let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

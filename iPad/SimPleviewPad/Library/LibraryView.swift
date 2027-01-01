@@ -7,7 +7,7 @@ struct LibraryView: View {
     @ObservedObject private var archive = PadRecordArchive.shared
     @State private var chooseFolder = false
     @State private var showsSettings = false
-    @StateObject private var recentPDFs = RecentPDFStore()
+    @ObservedObject var recentPDFs: RecentPDFStore
     var body: some View {
         TabView {
             NavigationStack {
@@ -49,13 +49,13 @@ struct LibraryView: View {
             await records
         }
         .onChange(of: archive.restoreRevision) {
-            recentPDFs.restoreArchive()
             Task { await library.restoreArchive() }
         }
         .onChange(of: library.isReady) { _, ready in
             if ready { Task { await library.restoreArchive() } }
         }
         .onChange(of: scenePhase) { _, phase in
+            if phase == .active { archive.maintainHistory() }
             guard phase == .inactive, archive.location != nil else { return }
             let activity = PDFSaveActivity()
             Task {
@@ -260,7 +260,10 @@ struct RecentPDFView: View {
     @State private var imports: [LibraryEntry]?
     @State private var scannedRevision: Int?
     @State private var opened: ReaderFile?
-    @State private var openingOriginal = false
+    @State private var openingRecord = false
+    // nil 表示普通浏览。空集合仍是编辑状态，支持取消勾选和跨来源选择。
+    @State private var selection: Set<RecentPDFStore.RecordID>?
+    @State private var confirmingRemoval = false
 
     private enum Category: String, CaseIterable {
         case files = "iCloud 与本机"
@@ -318,10 +321,27 @@ struct RecentPDFView: View {
         }
         .navigationTitle("PDF")
         .toolbar {
-            Button("打开文件", systemImage: "doc.badge.plus") {
-                category = .files
-                opening.begin()
+            if let selection {
+                Button("移除 \(selection.count) 条记录", systemImage: "trash", role: .destructive) {
+                    confirmingRemoval = true
+                }
+                .disabled(selection.isEmpty)
+                Button("完成") { self.selection = nil }
+            } else {
+                Button("打开文件", systemImage: "doc.badge.plus") {
+                    category = .files
+                    opening.begin()
+                }
             }
+        }
+        .alert("移除所选打开记录？", isPresented: $confirmingRemoval, presenting: selection) { records in
+            Button("取消", role: .cancel) {}
+            Button("移除记录", role: .destructive) {
+                store.removeRecords(records)
+                selection = nil
+            }
+        } message: { records in
+            Text("将移除 \(records.count) 条打开记录。原 PDF 仍保存在原位置。")
         }
         .sheet(isPresented: $opening.pickerPresented, onDismiss: opening.didDismiss) {
             OriginalPDFPicker { opening.didSelect($0) }
@@ -364,14 +384,14 @@ struct RecentPDFView: View {
 
     private var originalCovers: some View {
         ForEach(store.entries) { entry in
-            Button {
-                guard !openingOriginal else { return }
-                openingOriginal = true
+            recordCard(.file(entry.id)) {
+                guard !openingRecord else { return }
+                openingRecord = true
                 Task {
-                    defer { openingOriginal = false }
+                    defer { openingRecord = false }
                     do {
                         let url = try await store.resolveOriginal(entry)
-                        opening.opened = LibraryEntry(url: url, folder: false)
+                        if selection == nil { opening.opened = LibraryEntry(url: url, folder: false) }
                     } catch {
                         store.error = "此文件暂时无法访问，请通过“打开文件”重新选择。"
                     }
@@ -379,22 +399,58 @@ struct RecentPDFView: View {
             } label: {
                 RecentOriginalCover(entry: entry, revision: coverRevision, store: store)
             }
-            .buttonStyle(.plain)
-            .contextMenu { Button("移除记录", systemImage: "clock.badge.xmark") { store.remove(entry) } }
         }
     }
 
     private var webDAVCovers: some View {
         ForEach(store.webDAVEntries) { entry in
-            Button {
-                do { opened = .webDAV(try store.document(for: entry)) }
-                catch { store.error = error.localizedDescription }
+            recordCard(.webDAV(entry.id)) {
+                guard !openingRecord else { return }
+                openingRecord = true
+                Task {
+                    defer { openingRecord = false }
+                    do {
+                        let document = try await store.document(for: entry)
+                        if selection == nil { opened = .webDAV(document) }
+                    } catch { store.error = error.localizedDescription }
+                }
             } label: {
                 DocumentCoverView(url: nil, title: entry.title, revision: coverRevision,
                                   detail: entry.url.deletingLastPathComponent().lastPathComponent, webDAV: entry)
             }
-            .buttonStyle(.plain)
-            .contextMenu { Button("移除记录", systemImage: "clock.badge.xmark") { store.remove(entry) } }
+        }
+    }
+
+    private func recordCard<Cover: View>(
+        _ id: RecentPDFStore.RecordID, open: @escaping () -> Void, @ViewBuilder label: () -> Cover
+    ) -> some View {
+        let checked = selection?.contains(id) == true
+        return Button {
+            if selection != nil {
+                if checked { selection?.remove(id) } else { selection?.insert(id) }
+            } else {
+                open()
+            }
+        } label: {
+            label()
+                .overlay(alignment: .topTrailing) {
+                    if selection != nil {
+                        Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                            .font(.title2)
+                            .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+                            .padding(4).background(.regularMaterial, in: Circle())
+                            .padding(8)
+                            .accessibilityHidden(true)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(checked ? .isSelected : [])
+        .contextMenu {
+            if selection == nil {
+                Button("编辑记录", systemImage: "checkmark.circle") { selection = [id] }
+                Button("移除记录", systemImage: "clock.badge.xmark") { store.removeRecords([id]) }
+            }
         }
     }
 
@@ -404,6 +460,7 @@ struct RecentPDFView: View {
                 DocumentCoverView(url: entry.url, title: entry.title, revision: coverRevision)
             }
             .buttonStyle(.plain)
+            .disabled(selection != nil)
         }
     }
 }

@@ -146,12 +146,14 @@ final class NotebookSession: ObservableObject {
             if !nativeRendering { softwareRenderer = SoftwarePageRenderer(data: data) }
             self.version = version
             // 发布文档前确定初始页码，让两种渲染器第一次布局就有正确的目标。
-            pageIndex = ReadingPositions.page(for: readingPositionKey, count: prepared.document.pageCount)
+            pageIndex = ReadingPositions.restorePage(for: readingPositionKey, count: prepared.document.pageCount)
             document = prepared.document
             error = nil
             if let webDAV {
                 // 复用阅读器已收到的 PDF；封面渲染不阻塞页面出现，也不另发下载。
                 Task(priority: .utility) { await DocumentCoverCache.shared.store(data, for: webDAV) }
+            } else if case .local(let fileVersion) = version {
+                Task(priority: .utility) { await DocumentCoverCache.shared.markOpened(url, version: fileVersion) }
             }
         } catch is CancellationError {
             if !isClosed { openingFailure = "打开已取消，请重试。" }
