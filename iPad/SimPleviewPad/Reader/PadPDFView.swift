@@ -97,7 +97,10 @@ struct PadPDFView: UIViewControllerRepresentable {
                         guard let self, let view else { return }
                         if name == .PDFViewPageChanged, let page = view.currentPage, let document = view.document {
                             let index = document.index(for: page)
-                            if !view.isLayingOutPage, (0..<document.pageCount).contains(index), self.session.pageIndex != index {
+                            // PDFKit 把双页的左页报告成 currentPage，保留跳页时明确选中的右页。
+                            let sameSpread = view.displayMode == .twoUp && index / 2 == self.session.pageIndex / 2
+                            if !view.isLayingOutPage, !sameSpread,
+                               (0..<document.pageCount).contains(index), self.session.pageIndex != index {
                                 self.session.pageIndex = index
                             }
                             self.requestUpdate()
@@ -397,7 +400,8 @@ struct PadPDFView: UIViewControllerRepresentable {
             updateLayouts()
             // 退出书写时先归还画布焦点，再把触摸交回 PDFKit 选字手势。
             if view.isInMarkupMode != enabled { view.isInMarkupMode = enabled }
-            if !session.isUsingTool, !session.adjustingInk, let page = view.currentPage,
+            let focusedPage = view.displayMode == .twoUp ? view.document?.page(at: session.pageIndex) : view.currentPage
+            if !session.isUsingTool, !session.adjustingInk, let page = focusedPage,
                let (_, canvas) = canvases[ObjectIdentifier(page)] {
                 session.canvas = canvas
                 if enabled { showPicker(for: canvas) }
@@ -444,6 +448,12 @@ struct PadPDFView: UIViewControllerRepresentable {
         func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
             guard session.writing, session.annotationsVisible, canvasView.isUserInteractionEnabled else { return }
             session.isUsingTool = true
+            // 双页以实际落笔页为焦点。工具面板在这笔完成后仍绑定同一张画布。
+            if let view = session.pdfView, view.displayMode == .twoUp, let document = view.document,
+               let (page, _) = canvases.values.first(where: { $0.1 === canvasView }) {
+                let index = document.index(for: page)
+                if (0..<document.pageCount).contains(index), session.pageIndex != index { session.pageIndex = index }
+            }
             // 连续阅读时，实际落笔页不一定是 PDFKit 的 currentPage。
             // 工具栏和撤销应跟随正在使用的画布，而不是仍可见的上一页。
             if session.canvas !== canvasView {

@@ -1,24 +1,28 @@
 import UIKit
 import PDFKit
+import PencilKit
 import SwiftUI
 
-/// 原生 PDFView 始终负责当前页。卷页时在它上方露出相邻页的临时预览，
+/// 原生 PDFView 负责静止的纸面。卷页时在它上方露出下一组页面的临时预览，
 /// 手指松开并完成动画后才提交页码。
 @MainActor
 final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
     let pdfView: ReadingPDFView?
     private let session: NotebookSession
-    private var softwarePage: UIHostingController<SoftwareBookPage>?
+    private var softwarePages: [Int: UIHostingController<SoftwareBookPage>] = [:]
     private var displayedIndex: Int?
     private var bookViewport: CGRect?
+    private var fittedPageIDs: [ObjectIdentifier] = []
     private var continuousLayout: ContinuousLayout?
     private var revision = -1
     private var showsAnnotations = true
     private var previews: [Int: CGImage] = [:]
     private var previewTask: Task<Void, Never>?
     private var candidate: Turn?
+    private var swipeStartPage: Int?
     private var activeTurn: Turn?
     private var curl: PaperCurlView?
+    private var pendingAdvance = false
 
     private struct ContinuousLayout {
         let autoScales: Bool
@@ -28,8 +32,14 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
         let displaysPageBreaks: Bool
     }
 
-    private struct PageFit {
+    private struct PageFrame {
+        let index: Int
+        let page: PDFPage
         let rect: CGRect
+    }
+
+    private struct BookFit {
+        let pages: [PageFrame]
         let scale: CGFloat
     }
 
@@ -37,8 +47,10 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
         let from: Int
         let destination: Int
         let revision: Int
+        let turningPage: Int
         let sheet: CGRect
-        let nextSheet: CGRect
+        let spine: CGFloat?
+        let nextPages: [PageFrame]
         let corner: CGPoint
         var direction: CGFloat { destination > from ? -1 : 1 }
     }
@@ -50,6 +62,15 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
                                  NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
         pan.delegate = self
         return pan
+    }()
+
+    private lazy var doublePageTap: UITapGestureRecognizer = {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(tapPageCorner(_:)))
+        tap.numberOfTapsRequired = 2
+        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        return tap
     }()
 
     init(session: NotebookSession, pdfView: ReadingPDFView? = nil) {
@@ -65,22 +86,36 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
         view.backgroundColor = .secondarySystemBackground
         view.addGestureRecognizer(cornerPan)
         if let pdfView { embed(pdfView) }
+        view.addGestureRecognizer(doublePageTap)
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         guard session.pageTurning == .curl, bookViewport != view.bounds else { return }
         // 旋转或调整窗口大小时，旧手势对应的纸角已经失效。
+        let wasDouble = bookViewport.map { $0.width > $0.height }
         cancelTurn()
-        layoutBookPage(at: session.pageIndex)
+        updatePageTap(reset: true)
+        if let fit = bookFit(at: session.pageIndex) { layoutBook(fit) }
+        if displayedIndex != nil, wasDouble != (pagesPerTurn == 2) {
+            previews.removeAll()
+            prepareNeighbors(of: session.pageIndex, coalescingEdits: false)
+        }
     }
 
     deinit { previewTask?.cancel() }
 
-    func update() {
+    func update(resetTapsOnPageChange: Bool = true) {
         loadViewIfNeeded()
         let book = session.pageTurning == .curl
         if cornerPan.isEnabled != canTurn { cornerPan.isEnabled = canTurn }
+        let changedPage = displayedIndex != session.pageIndex
+        let resetTaps = resetTapsOnPageChange && changedPage
+        if resetTaps {
+            pendingAdvance = false
+            swipeStartPage = nil
+        }
+        updatePageTap(reset: resetTaps)
         if let activeTurn, !canTurn || activeTurn.from != session.pageIndex || activeTurn.revision != session.revision {
             cancelTurn()
         }
@@ -93,7 +128,6 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
             }
             return
         }
-        let changedPage = displayedIndex != session.pageIndex
         let appearanceChanged = revision != session.revision || showsAnnotations != session.annotationsVisible
         guard changedPage || appearanceChanged else { return }
         let hadPage = displayedIndex != nil
@@ -103,8 +137,9 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
             showsAnnotations = session.annotationsVisible
             previews.removeAll()
         }
-        if changedPage || pdfView?.currentPage !== session.document?.page(at: session.pageIndex) {
-            layoutBookPage(at: session.pageIndex)
+        if let fit = bookFit(at: session.pageIndex),
+           bookViewport != view.bounds || fittedPageIDs != fit.pages.map({ ObjectIdentifier($0.page) }) {
+            layoutBook(fit)
         }
         prepareNeighbors(of: session.pageIndex, coalescingEdits: hadPage && !changedPage)
     }
@@ -114,29 +149,58 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
             && !(session.writing && session.fingerDrawing)
     }
 
+    private func updatePageTap(reset: Bool) {
+        if reset { doublePageTap.isEnabled = false }
+        if doublePageTap.isEnabled != canTurn { doublePageTap.isEnabled = canTurn }
+    }
+
+    private var displayedBook: BookFit? {
+        guard canTurn, displayedIndex == session.pageIndex, bookViewport == view.bounds else { return nil }
+        return bookFit(at: session.pageIndex)
+    }
+
     private func embed(_ child: UIView) {
         child.frame = view.bounds
         child.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(child)
     }
 
-    /// 页面、卷页纹理及四角命中共用同一份整页几何。
-    private func pageFit(for page: PDFPage) -> PageFit? {
-        let box = page.bounds(for: .cropBox)
+    private var pagesPerTurn: Int { view.bounds.width > view.bounds.height ? 2 : 1 }
+
+    private func spreadStart(for index: Int) -> Int { index - index % pagesPerTurn }
+
+    /// 一组纸面共享整页缩放比例。原生视图用它锁定缩放，兼容阅读和预览用各页矩形定位。
+    private func bookFit(at index: Int) -> BookFit? {
         let viewport = view.bounds
-        guard !viewport.isEmpty, box.width.isFinite, box.height.isFinite,
-              box.width > 0, box.height > 0 else { return nil }
-        let size = page.rotation % 180 == 0 ? box.size : CGSize(width: box.height, height: box.width)
-        let scale = min(viewport.width / size.width, viewport.height / size.height)
+        guard !viewport.isEmpty, let document = session.document, (0..<document.pageCount).contains(index) else { return nil }
+        let first = spreadStart(for: index)
+        let indices = first..<min(first + pagesPerTurn, document.pageCount)
+        var pages: [(index: Int, page: PDFPage, size: CGSize)] = []
+        for index in indices {
+            guard let page = document.page(at: index) else { return nil }
+            let size = page.bounds(for: .cropBox).size
+            guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+            let rotated = page.rotation % 180 != 0
+            pages.append((index, page, rotated ? CGSize(width: size.height, height: size.width) : size))
+        }
+        let width = pages.reduce(CGFloat.zero) { $0 + $1.size.width }
+        let height = pages.map(\.size.height).max() ?? 0
+        let scale = min(viewport.width / width, viewport.height / height)
         guard scale.isFinite, scale > 0 else { return nil }
-        let width = size.width * scale, height = size.height * scale
-        let rect = CGRect(x: viewport.midX - width / 2, y: viewport.midY - height / 2, width: width, height: height)
-        return PageFit(rect: rect, scale: scale)
+        var x = viewport.midX - width * scale / 2
+        let frames = pages.map { index, page, size in
+            let rect = CGRect(x: x, y: viewport.midY - size.height * scale / 2,
+                              width: size.width * scale, height: size.height * scale)
+            x = rect.maxX
+            return PageFrame(index: index, page: page, rect: rect)
+        }
+        return BookFit(pages: frames, scale: scale)
     }
 
-    private func layoutBookPage(at index: Int) {
-        guard let page = session.document?.page(at: index), let fit = pageFit(for: page) else { return }
+    private func layoutBook(_ fit: BookFit) {
+        guard let page = fit.pages.first?.page else { return }
         bookViewport = view.bounds
+        fittedPageIDs = fit.pages.map { ObjectIdentifier($0.page) }
         if let pdfView {
             pdfView.isLayingOutPage = true
             defer { pdfView.isLayingOutPage = false }
@@ -146,7 +210,11 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
                     displaysPageBreaks: pdfView.displaysPageBreaks)
                 pdfView.autoScales = false
                 pdfView.displaysPageBreaks = false
-                pdfView.displayMode = .singlePage
+            }
+            let mode: PDFDisplayMode = pagesPerTurn == 2 ? .twoUp : .singlePage
+            if pdfView.displayMode != mode {
+                pdfView.displaysAsBook = false
+                pdfView.displayMode = mode
             }
             if pdfView.currentPage !== page { pdfView.go(to: page) }
             pdfView.layoutIfNeeded()
@@ -155,20 +223,26 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
             setScaleLimits(in: pdfView, minimum: fit.scale, maximum: fit.scale)
             if pdfView.scaleFactor != fit.scale { pdfView.scaleFactor = fit.scale }
         } else if let renderer = session.softwareRenderer {
-            if let softwarePage {
-                softwarePage.view.frame = fit.rect
-                if softwarePage.rootView.index != index {
-                    softwarePage.rootView = SoftwareBookPage(renderer: renderer, index: index)
+            let visible = Set(fit.pages.map(\.index))
+            for index in softwarePages.keys.filter({ !visible.contains($0) }) {
+                guard let host = softwarePages.removeValue(forKey: index) else { continue }
+                host.willMove(toParent: nil)
+                host.view.removeFromSuperview()
+                host.removeFromParent()
+            }
+            for page in fit.pages {
+                if let host = softwarePages[page.index] {
+                    host.view.frame = page.rect
+                    continue
                 }
-            } else {
-                let host = UIHostingController(rootView: SoftwareBookPage(renderer: renderer, index: index))
+                let host = UIHostingController(rootView: SoftwareBookPage(renderer: renderer, index: page.index))
                 // 纸面已在外层居中；避免状态栏和底部安全区再次缩小位图。
                 host.safeAreaRegions = []
                 addChild(host)
-                host.view.frame = fit.rect
+                host.view.frame = page.rect
                 view.addSubview(host.view)
                 host.didMove(toParent: self)
-                softwarePage = host
+                softwarePages[page.index] = host
             }
         }
     }
@@ -202,14 +276,18 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
     private func prepareNeighbors(of index: Int, coalescingEdits: Bool) {
         previewTask?.cancel()
         guard let count = session.document?.pageCount else { return }
-        let indices = [index + 1, index, index - 1].filter { (0..<count).contains($0) }
+        let length = pagesPerTurn, first = spreadStart(for: index)
+        let indices = [first + length, first, first - length].flatMap { $0..<($0 + length) }
+            .filter { (0..<count).contains($0) }
+        // 双页时最多缓存六张纸。降低过渡纹理尺寸，常驻预算与单页接近。
+        let dimension: CGFloat = length == 2 ? 1024 : 1536
         previews = previews.filter { indices.contains($0.key) }
         let missing = indices.filter { previews[$0] == nil }
         guard !missing.isEmpty else { return }
         let renderer = session.softwareRenderer
         let storage = session.storage
         let annotations = showsAnnotations
-        // 只保留当前页与相邻页的纹理，卷页中的每一帧只更新图层。
+        // 只保留当前组与相邻组的纹理，卷页中的每一帧只更新图层。
         previewTask = Task(priority: .utility) { [weak self] in
             // 笔迹或批注连续变化时，只为最后一次编辑生成预览。
             if coalescingEdits {
@@ -218,12 +296,12 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
             guard !Task.isCancelled else { return }
             if let renderer {
                 for index in missing {
-                    let data = try? await renderer.image(page: index, maximumDimension: 1536)
+                    let data = try? await renderer.image(page: index, maximumDimension: Int(dimension))
                     guard !Task.isCancelled else { return }
                     self?.receivePreview(data, at: index)
                 }
             } else if let snapshot = try? self?.session.previewSnapshot() {
-                let images = try? await storage.pageImages(snapshot, pages: missing, maximumDimension: 1536,
+                let images = try? await storage.pageImages(snapshot, pages: missing, maximumDimension: dimension,
                                                            showsAnnotations: annotations)
                 guard !Task.isCancelled, let images else { return }
                 for (index, data) in images { self?.receivePreview(data, at: index) }
@@ -234,73 +312,203 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
     private func receivePreview(_ data: Data?, at index: Int) {
         guard let data, let image = UIImage(data: data)?.cgImage else { return }
         previews[index] = image
-        if activeTurn?.destination == index { curl?.setPreview(image) }
-        if activeTurn?.from == index { curl?.setPaperPrint(image) }
+        curl?.setPreview(image, at: index)
+        if let activeTurn, activeTurn.spine == nil, activeTurn.turningPage == index {
+            curl?.setPaperPrint(image)
+        }
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        let index = session.pageIndex
-        guard canTurn, activeTurn == nil, displayedIndex == index, bookViewport == view.bounds,
-              let document = session.document,
-              let page = document.page(at: index), let sheet = pageFit(for: page)?.rect else { return false }
+        guard let fit = displayedBook else { return false }
         let position = touch.location(in: view)
-        let right = position.x >= sheet.midX, bottom = position.y >= sheet.midY
+        if gestureRecognizer !== cornerPan {
+            return canTapPageCorner(at: position, in: fit)
+        }
+        guard activeTurn == nil else { return false }
+        swipeStartPage = nil
+        if touch.type == .direct, spreadStart(for: session.pageIndex) > 0, !hasTextSelection {
+            swipeStartPage = session.pageIndex
+        }
+        candidate = cornerTurn(at: position, in: fit)
+        return candidate != nil || swipeStartPage != nil
+    }
+
+    private var hasTextSelection: Bool {
+        pdfView?.currentSelection?.string?.isEmpty == false
+    }
+
+    private func cornerTurn(at position: CGPoint, in fit: BookFit) -> Turn? {
+        let forward = position.x >= view.bounds.midX
+        let turningPage = forward ? fit.pages.last : fit.pages.first
+        guard let turningPage else { return nil }
+        let sheet = pageRectangle(for: turningPage)
+        guard !sheet.isEmpty else { return nil }
+        let right = fit.pages.count == 1 ? position.x >= sheet.midX : forward
+        let bottom = position.y >= sheet.midY
         let corner = CGPoint(x: right ? sheet.maxX : sheet.minX, y: bottom ? sheet.maxY : sheet.minY)
         let windowCorner = CGPoint(x: right ? view.bounds.maxX : view.bounds.minX,
                                    y: bottom ? view.bounds.maxY : view.bounds.minY)
-        // 留出内侧落点，避免必须从 iPadOS 的窗口缩放手柄或屏幕边缘起手。
-        // 横竖页留白不同，也可以从对应的窗口角落向内拖动。
-        let paperReach = min(112, max(64, min(sheet.width, sheet.height) * 0.18))
-        let windowReach = min(112, max(64, min(view.bounds.width, view.bounds.height) * 0.18))
-        let nearPaper = abs(position.x - corner.x) <= paperReach && abs(position.y - corner.y) <= paperReach
-        let nearWindow = abs(position.x - windowCorner.x) <= windowReach && abs(position.y - windowCorner.y) <= windowReach
-        let destination = index + (right ? 1 : -1)
-        guard nearPaper || nearWindow,
-              (0..<document.pageCount).contains(destination),
-              let nextPage = document.page(at: destination),
-              let nextSheet = pageFit(for: nextPage)?.rect else { return false }
-        candidate = Turn(from: index, destination: destination, revision: session.revision,
-                         sheet: sheet, nextSheet: nextSheet, corner: corner)
-        return true
+        // 纸面与窗口角落都可起手，适应横竖页留白。按短边扩大热区，中心区域仍留给正文。
+        let nearPaper = isNearCorner(position, corner: corner, in: sheet)
+        let nearWindow = isNearCorner(position, corner: windowCorner, in: view.bounds)
+        guard nearPaper || nearWindow else { return nil }
+        return pageTurn(from: fit, page: turningPage, sheet: sheet, corner: corner)
+    }
+
+    private func pageRectangle(for frame: PageFrame) -> CGRect {
+        guard let pdfView else { return frame.rect }
+        let bounds = frame.page.bounds(for: .cropBox)
+        return pdfView.convert(pdfView.convert(bounds, from: frame.page), to: view)
+    }
+
+    private func isNearCorner(_ position: CGPoint, corner: CGPoint, in rect: CGRect) -> Bool {
+        let reach = min(200, max(108, min(rect.width, rect.height) * 0.30))
+        return abs(position.x - corner.x) <= reach && abs(position.y - corner.y) <= reach
+    }
+
+    private func canTapPageCorner(at position: CGPoint, in fit: BookFit) -> Bool {
+        guard let frame = fit.pages.last else { return false }
+        let sheet = pageRectangle(for: frame)
+        let paperCorner = CGPoint(x: sheet.maxX, y: sheet.maxY)
+        let viewport = view.bounds
+        let windowCorner = CGPoint(x: viewport.maxX, y: viewport.maxY)
+        let nearPaper = position.x >= sheet.midX && position.y >= sheet.midY
+            && isNearCorner(position, corner: paperCorner, in: sheet)
+        let nearWindow = position.x >= viewport.midX && position.y >= viewport.midY
+            && isNearCorner(position, corner: windowCorner, in: viewport)
+        guard !sheet.isEmpty, nearPaper || nearWindow else { return false }
+
+        let pagePoint: CGPoint
+        if let pdfView {
+            let point = view.convert(position, to: pdfView)
+            guard let page = pdfView.page(for: point, nearest: false) else { return true }
+            guard page === frame.page else { return false }
+            pagePoint = pdfView.convert(point, to: page)
+        } else {
+            guard sheet.contains(position) else { return true }
+            guard let reference = frame.page.pageRef else { return false }
+            // 兼容模式与位图渲染共用 cropBox 变换，旋转后的 PDF 也按纸面坐标命中。
+            let transform = reference.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: sheet.size),
+                                                          rotate: 0, preserveAspectRatio: true)
+            pagePoint = CGPoint(x: position.x - sheet.minX, y: sheet.maxY - position.y).applying(transform.inverted())
+        }
+
+        let page = frame.page
+        guard page.annotation(at: pagePoint) == nil else { return false }
+        // 部分 PDF 在空白处也会返回最近的词。用实际字框区分文字与空白。
+        if let word = page.selectionForWord(at: pagePoint),
+           word.bounds(for: page).insetBy(dx: -2, dy: -2).contains(pagePoint) { return false }
+        guard session.annotationsVisible else { return true }
+        let crop = page.bounds(for: .cropBox)
+        let inkPoint = CGPoint(x: pagePoint.x - crop.minX, y: crop.maxY - pagePoint.y)
+        return !session.drawing(for: page).strokes.contains { $0.renderBounds.contains(inkPoint) }
+    }
+
+    private func pageTurn(from fit: BookFit, page: PageFrame, sheet: CGRect, corner: CGPoint) -> Turn? {
+        let index = session.pageIndex
+        let forward = corner.x > sheet.midX
+        let destination = spreadStart(for: index) + (forward ? pagesPerTurn : -pagesPerTurn)
+        guard let next = bookFit(at: destination) else { return nil }
+        let spine = fit.pages.count == 2 ? (forward ? sheet.minX : sheet.maxX) : nil
+        return Turn(from: index, destination: destination, revision: session.revision,
+                    turningPage: page.index, sheet: sheet, spine: spine, nextPages: next.pages, corner: corner)
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard let candidate else { return false }
+        guard gestureRecognizer === cornerPan else { return true }
         let velocity = cornerPan.velocity(in: view)
-        let verticalDirection: CGFloat = candidate.corner.y < candidate.sheet.midY ? 1 : -1
-        return velocity.x * candidate.direction > 0 || velocity.y * verticalDirection > 0
+        let swipingBack = swipeStartPage != nil && isRightSwipe(velocity)
+        if let candidate, candidate.direction > 0 || !swipingBack {
+            let verticalDirection: CGFloat = candidate.corner.y < candidate.sheet.midY ? 1 : -1
+            if velocity.x * candidate.direction > 0 || velocity.y * verticalDirection > 0 { return true }
+        }
+        // 右侧纸角向右滑也可回翻；从纸角朝页内拖动则保留跟手卷页。
+        candidate = nil
+        return swipingBack
+    }
+
+    private func isRightSwipe(_ movement: CGPoint) -> Bool {
+        movement.x > abs(movement.y) * 1.5
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
         // 只有角落内侧的拖动才优先于 PDFKit 的平移，其他触摸仍由正文处理。
-        otherGestureRecognizer is UIPanGestureRecognizer
+        gestureRecognizer === cornerPan && candidate != nil && otherGestureRecognizer is UIPanGestureRecognizer
             && otherGestureRecognizer.view?.isDescendant(of: view) == true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === cornerPan {
+            // 正文右滑在松手时才判定，期间继续允许 PDFKit 自己处理滚动视图。
+            return candidate == nil && activeTurn == nil && swipeStartPage != nil
+                && (otherGestureRecognizer.view as? UIScrollView)?.panGestureRecognizer === otherGestureRecognizer
+        }
+        // 空白角落可以与 PDFKit 本身的点按共存。正文中的文字和标注在落指阶段就已排除。
+        guard let pdfView else { return false }
+        return otherGestureRecognizer is UITapGestureRecognizer
+            && otherGestureRecognizer.view?.isDescendant(of: pdfView) == true
+    }
+
+    @objc private func tapPageCorner(_ tap: UITapGestureRecognizer) {
+        guard tap.state == .ended, displayedBook != nil else { return }
+        if activeTurn != nil {
+            pendingAdvance = true
+        } else {
+            startAutomaticTurn(forward: true)
+        }
+    }
+
+    private func startAutomaticTurn(forward: Bool) {
+        guard let fit = displayedBook else { return }
+        guard let page = forward ? fit.pages.last : fit.pages.first else { return }
+        let sheet = pageRectangle(for: page)
+        let corner = CGPoint(x: forward ? sheet.maxX : sheet.minX, y: sheet.maxY)
+        guard !sheet.isEmpty, let turn = pageTurn(from: fit, page: page, sheet: sheet, corner: corner) else { return }
+        beginTurn(turn)
+        finishTurn(commit: true)
+    }
+
+    private func beginTurn(_ turn: Turn) {
+        activeTurn = turn
+        candidate = nil
+        // 手指拖动及点按复用同一个卷页动画，始终等动画结束再切换实际页码。
+        let overlay = PaperCurlView(viewport: view.bounds, sheet: turn.sheet, corner: turn.corner,
+                                    spine: turn.spine, print: previews[turn.turningPage],
+                                    nextPages: turn.nextPages.map {
+                                        (index: $0.index, frame: $0.rect, image: previews[$0.index])
+                                    })
+        view.addSubview(overlay)
+        curl = overlay
     }
 
     @objc private func pullCorner() {
         switch cornerPan.state {
         case .began:
             guard let candidate else { return }
-            activeTurn = candidate
-            self.candidate = nil
-            // 用户明确选择了仿真翻书，低动态设置只缩短松手过渡，保留手指控制的卷曲。
-            let overlay = PaperCurlView(viewport: view.bounds, sheet: candidate.sheet, corner: candidate.corner,
-                                        print: previews[candidate.from], nextSheet: candidate.nextSheet,
-                                        preview: previews[candidate.destination])
-            view.addSubview(overlay)
-            curl = overlay
+            beginTurn(candidate)
             moveCorner(for: candidate)
         case .changed:
             if let activeTurn { moveCorner(for: activeTurn) }
         case .ended:
-            guard let activeTurn else { return }
+            defer { swipeStartPage = nil }
+            let movement = cornerPan.translation(in: view)
+            let distance = min(120, max(76, view.bounds.width * 0.12))
+            let swipedBack = swipeStartPage == session.pageIndex && !hasTextSelection
+                && movement.x >= distance && isRightSwipe(movement)
+            guard let activeTurn else {
+                if swipedBack { startAutomaticTurn(forward: false) }
+                return
+            }
             moveCorner(for: activeTurn)
-            let travel = cornerPan.translation(in: view).x * activeTurn.direction
+            let travel = movement.x * activeTurn.direction
             let speed = cornerPan.velocity(in: view).x * activeTurn.direction
             let momentum = max(-0.13, min(0.13, speed * 0.11 / activeTurn.sheet.width))
-            finishTurn(commit: travel / activeTurn.sheet.width + momentum >= 0.34)
+            let crossedThreshold = travel / activeTurn.sheet.width + momentum >= 0.34
+            finishTurn(commit: crossedThreshold || (activeTurn.direction > 0 && swipedBack))
         case .cancelled, .failed:
+            swipeStartPage = nil
             finishTurn(commit: false)
         default:
             break
@@ -309,7 +517,9 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
 
     private func moveCorner(for turn: Turn) {
         let drag = cornerPan.translation(in: view)
-        let inward = max(0, drag.x * turn.direction)
+        let travel = max(0, drag.x * turn.direction)
+        // 横屏纸角最多到达书脊的镜像位置，避免把翻过的纸张拖出书本。
+        let inward = turn.spine == nil ? travel : min(travel, 2 * turn.sheet.width)
         let vertical = turn.corner.y < turn.sheet.midY ? max(0, drag.y) : min(0, drag.y)
         curl?.move(to: CGPoint(x: turn.corner.x + inward * turn.direction, y: turn.corner.y + vertical))
     }
@@ -324,8 +534,13 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
             if commit, self.session.pageIndex == activeTurn.from, self.session.revision == activeTurn.revision {
                 self.session.go(to: activeTurn.destination)
             }
-            self.update()
+            // 手势翻页提交时保留正在识别的点按序列。跳页或旋转才清空它。
+            self.update(resetTapsOnPageChange: false)
             overlay?.removeFromSuperview()
+            if self.pendingAdvance {
+                self.pendingAdvance = false
+                self.startAutomaticTurn(forward: true)
+            }
         }
         curl.finish(turningPage: commit, completion: completion)
     }
@@ -336,10 +551,13 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
         curl = nil
         activeTurn = nil
         candidate = nil
+        swipeStartPage = nil
+        pendingAdvance = false
     }
 
     func stop() {
         cancelTurn()
+        doublePageTap.isEnabled = false
         previewTask?.cancel()
         previewTask = nil
         previews.removeAll()

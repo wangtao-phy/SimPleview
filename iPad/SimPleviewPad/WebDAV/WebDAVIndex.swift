@@ -24,9 +24,11 @@ actor WebDAVIndex {
     }
     private var refreshes: [String: Refresh] = [:]
     private var incomplete: [String: (retryAfter: ContinuousClock.Instant, result: ScanResult)] = [:]
+    private let reportRetryAfter = NSCache<NSString, NSDate>()
     private let clock = ContinuousClock()
 
     init(id: UUID, cacheDirectory: URL = .cachesDirectory) {
+        reportRetryAfter.countLimit = 256
         file = cacheDirectory.appending(path: "WebDAV", directoryHint: .isDirectory)
             .appending(path: "\(id.uuidString).sqlite3", directoryHint: .notDirectory)
     }
@@ -39,6 +41,7 @@ actor WebDAVIndex {
         }
         refreshes.removeAll()
         incomplete.removeAll()
+        reportRetryAfter.removeAllObjects()
         database = nil
         try? FileManager.default.removeItem(at: file)
     }
@@ -136,7 +139,7 @@ actor WebDAVIndex {
     }
 
     /// 父目录刚从服务器取到的令牌，可校验此目录的直接成员。
-    func directory(_ url: URL, token: String?, force: Bool) throws -> [WebDAVEntry]? {
+    func directory(_ url: URL, token: String?, force: Bool, foldersOnly: Bool = false) throws -> [WebDAVEntry]? {
         try Task.checkCancellation()
         let db = try connection()
         let key = try WebDAVPath.directoryKey(url)
@@ -148,25 +151,44 @@ actor WebDAVIndex {
         guard useCached else { return nil }
         // 此目录已经校验，但磁盘中的子目录条目不携带实时令牌。
         if token != nil { try db.run("UPDATE folders SET checked = ? WHERE url = ?", [Self.now, key]) }
-        return try entries(in: key, db: db)
+        return try entries(in: key, db: db, foldersOnly: foldersOnly)
     }
 
     /// 仅用完整目录快照的令牌作为增量起点。
-    func syncBaseline(_ directory: URL) throws -> (token: String, entries: [WebDAVEntry])? {
-        let db = try connection()
+    func deltaToken(at directory: URL) throws -> String? {
+        try Task.checkCancellation()
         let key = try WebDAVPath.directoryKey(directory)
-        guard let token = try syncToken(at: key, db: db) else { return nil }
-        return (token, try entries(in: key, db: db))
+        if let retry = reportRetryAfter.object(forKey: key as NSString), (retry as Date) > .now { return nil }
+        return try syncToken(at: key, db: connection())
     }
 
-    func recordDelta(_ listing: WebDAVClient.DirectoryListing, at directory: URL, after token: String) throws -> Bool {
+    func deferDelta(at directory: URL) throws {
+        try Task.checkCancellation()
+        let key = try WebDAVPath.directoryKey(directory)
+        // 只有服务端明确不支持 REPORT 时才暂缓，普通的令牌失效仍可在下次重新尝试。
+        reportRetryAfter.setObject(Date.now.addingTimeInterval(3600) as NSDate, forKey: key as NSString)
+    }
+
+    func recordDelta(_ delta: WebDAVClient.DirectoryDelta, at directory: URL, after token: String) throws -> [WebDAVEntry]? {
         try Task.checkCancellation()
         let db = try connection()
         let key = try WebDAVPath.directoryKey(directory)
         // 浏览目录可能已经取得较新的快照，不能用旧令牌的更新覆盖它。
-        guard try syncToken(at: key, db: db) == token else { return false }
-        try record(listing, at: directory)
-        return true
+        guard try syncToken(at: key, db: db) == token else { return nil }
+        if delta.changes.isEmpty {
+            // 目录未变时只滚动令牌和核对时间，不读取其中的 PDF 行。
+            try db.run("UPDATE folders SET checked = ?, token = ? WHERE url = ?", [Self.now, delta.token, key])
+            return try entries(in: key, db: db, foldersOnly: true)
+        }
+
+        let old = try entries(in: key, db: db)
+        var updated: [String: WebDAVEntry] = [:]
+        for entry in old { updated[try WebDAVPath.directoryKey(entry.url)] = entry }
+        for change in delta.changes { updated[change.key] = change.entry }
+        let listing = WebDAVClient.DirectoryListing(entries: Array(updated.values), hasUnavailableChildren: false,
+                                                     syncToken: delta.token)
+        try record(listing, replacing: old, at: key, db: db)
+        return listing.entries.filter(\.isDirectory)
     }
 
     private func syncToken(at key: String, db: Database) throws -> String? {
@@ -207,7 +229,11 @@ actor WebDAVIndex {
         try Task.checkCancellation()
         let db = try connection()
         let key = try WebDAVPath.directoryKey(directory)
-        let old = try entries(in: key, db: db)
+        try record(listing, replacing: entries(in: key, db: db), at: key, db: db)
+    }
+
+    private func record(_ listing: WebDAVClient.DirectoryListing, replacing old: [WebDAVEntry],
+                        at key: String, db: Database) throws {
         let previous = Dictionary(uniqueKeysWithValues: old.map { ($0.url.absoluteString, $0) })
         let current = Set(listing.entries.map(\.url.absoluteString))
         let removed = listing.hasUnavailableChildren ? [] : old.filter { !current.contains($0.url.absoluteString) }
@@ -232,6 +258,11 @@ actor WebDAVIndex {
                 try db.run("DELETE FROM entries WHERE parent = ? AND url = ?", [key, entry.url.absoluteString])
             }
             for entry in addedOrChanged {
+                // 同一地址从文件夹变成 PDF 时，也要清掉原文件夹下的缓存。
+                if !entry.isDirectory, previous[entry.url.absoluteString]?.isDirectory == true {
+                    let child = try WebDAVPath.directoryKey(entry.url)
+                    if !children.contains(child) { try removeTree(child, db: db) }
+                }
                 try db.run("""
                     INSERT INTO entries VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(parent, url) DO UPDATE SET title = excluded.title, folder = excluded.folder,
@@ -271,9 +302,10 @@ actor WebDAVIndex {
     // SQLite 默认按字节排序，所有以此目录开头的键都在这两个边界之间。
     private static func scopeEnd(_ key: String) -> String { String(key.dropLast()) + "0" }
 
-    private func entries(in key: String, db: Database) throws -> [WebDAVEntry] {
+    private func entries(in key: String, db: Database, foldersOnly: Bool = false) throws -> [WebDAVEntry] {
         var entries: [WebDAVEntry] = []
-        try db.run("SELECT url, title, folder FROM entries WHERE parent = ?", [key]) {
+        let sql = "SELECT url, title, folder FROM entries WHERE parent = ?" + (foldersOnly ? " AND folder = 1" : "")
+        try db.run(sql, [key]) {
             if let entry = Self.entry($0) { entries.append(entry) }
         }
         return entries
@@ -311,6 +343,8 @@ actor WebDAVIndex {
             )
             """)
         try migrateDirectoryKeys(db)
+        // 目录遍历只查子目录，单独索引这些行，避免扫描同一文件夹内的 PDF。
+        try db.run("CREATE INDEX IF NOT EXISTS folders_by_parent ON entries(parent) WHERE folder = 1")
         database = db
         return db
     }

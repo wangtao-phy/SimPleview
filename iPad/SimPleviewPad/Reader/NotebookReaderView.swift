@@ -17,7 +17,7 @@ struct NotebookReaderView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var session: NotebookSession
     @AppStorage("padPDFReadingBackground") private var readingBackground = PDFReadingBackground.original
-    @State private var pages = false
+    @State private var showsOutline = false
     @State private var jumping = false
     @State private var pageNumber = ""
     @State private var deletePage = false
@@ -71,11 +71,7 @@ struct NotebookReaderView: View {
         // 仅正文延伸到屏幕边缘；悬浮控件保留安全区，不占用 PDF 的布局高度。
         // 不给正文添加点击手势，避免与 PencilKit、选字及文内链接争夺触摸。
         .overlay(alignment: .top) {
-            ViewThatFits(in: .horizontal) {
-                navigationControls(expanded: true).padding(.horizontal, cornerClearance).padding(8)
-                navigationControls(expanded: false).padding(.horizontal, cornerClearance).padding(8)
-                navigationControls(expanded: false).padding(8)
-            }
+            navigationOverlay
         }
         .overlay(alignment: .leading) {
             if let message = session.readOnlyMessage {
@@ -85,7 +81,6 @@ struct NotebookReaderView: View {
                 .font(.caption).modifier(ReaderFloatingControls()).padding(8)
             } else { annotationControls.padding(8) }
         }
-        .overlay(alignment: .bottomTrailing) { pageControls.padding(.trailing, cornerClearance).padding(8) }
         .overlay(alignment: .bottom) {
             if case .blocked = session.webDAVStatus {
                 Text("已保存到本机 · WebDAV 待处理")
@@ -131,7 +126,11 @@ struct NotebookReaderView: View {
             Button("取消", role: .cancel) {}
             Button("删除", role: .destructive) { session.removePage() }
         } message: { Text("本页内容和手写笔迹将一同删除。") }
-        .sheet(isPresented: $pages) { PageListView(session: session) }
+        .sheet(isPresented: $showsOutline) {
+            if let document = session.document {
+                PDFOutlineView(document: document) { session.go(to: $0) }
+            }
+        }
         .sheet(isPresented: $searching) { PDFSearchView(session: session) }
         .fileExporter(isPresented: $exporting, document: export, contentType: .pdf, defaultFilename: session.url.deletingPathExtension().lastPathComponent) { result in
             if case .failure(let error) = result { session.error = error.localizedDescription }
@@ -153,17 +152,42 @@ struct NotebookReaderView: View {
     // 卷页时给纸角留出手指落点，连续阅读仍用原来的控件位置。
     private var cornerClearance: CGFloat { session.pageTurning == .curl ? 54 : 0 }
 
-    private func navigationControls(expanded: Bool) -> some View {
-        HStack(alignment: .top) {
-            Button(session.webDAV == nil ? "书架" : "返回 WebDAV", systemImage: "chevron.backward") {
-                Task { if await session.close() { dismiss() } }
-            }
-            .disabled(session.isSaving)
-            .help(session.title)
-            .modifier(ReaderFloatingControls())
-            Spacer(minLength: 8)
+    private var navigationOverlay: some View {
+        let margin: CGFloat = 8
+        let gap: CGFloat = 8
+        let hitSize = ReaderFloatingButtonStyle.hitSize
+        let padding = ReaderFloatingControls.groupPadding
+        // 返回、目录与右侧三个常用键各有固定触摸宽度。窄窗口优先缩短页码，
+        // 并把导出收进同一个「更多」菜单，避免展开菜单时更换锚点。
+        let compactWidth = 5 * hitSize + 4 * padding + gap + 2 * margin
+        return GeometryReader { geometry in
+            let width = geometry.size.width
+            let pageWidth = min(76, max(hitSize, width - compactWidth))
+            let requiredWidth = compactWidth + pageWidth + 2 * cornerClearance
+            let hasCornerSpace = width >= requiredWidth
+            let expanded = width >= requiredWidth + hitSize
+            navigationControls(expanded: expanded, gap: gap, pageWidth: pageWidth)
+                .padding(.horizontal, margin + (hasCornerSpace ? cornerClearance : 0))
+                .padding(.top, margin)
+        }
+        .frame(height: margin + hitSize + 2 * padding)
+    }
+
+    private func navigationControls(expanded: Bool, gap: CGFloat, pageWidth: CGFloat) -> some View {
+        HStack(alignment: .top, spacing: 0) {
             HStack(spacing: 0) {
-                Button("页面", systemImage: "square.grid.2x2") { pages = true }
+                Button(session.webDAV == nil ? "书架" : "返回 WebDAV", systemImage: "chevron.backward") {
+                    Task { if await session.close() { dismiss() } }
+                }
+                .disabled(session.isSaving)
+                .help(session.title)
+                Button("目录", systemImage: "list.bullet") { showsOutline = true }
+                    .disabled(session.document == nil)
+                pageControl(width: pageWidth)
+            }
+            .modifier(ReaderFloatingControls())
+            Spacer(minLength: gap)
+            HStack(spacing: 0) {
                 Button("搜索", systemImage: "magnifyingglass") { searching = true }
                 Menu {
                     Picker("翻页效果", selection: $session.pageTurning) {
@@ -253,20 +277,21 @@ struct NotebookReaderView: View {
         .modifier(ReaderFloatingControls())
     }
 
-    private var pageControls: some View {
-        HStack(spacing: 0) {
-            let pagePosition = "\(session.pageIndex + 1) / \(session.document?.pageCount ?? 0)"
-            Button(pagePosition) {
-                pageNumber = String(session.pageIndex+1)
-                jumping = true
-            }
-            .monospacedDigit()
-            .disabled(session.document == nil)
-            .accessibilityLabel("跳转页面")
-            .accessibilityValue(pagePosition)
-
+    private func pageControl(width: CGFloat) -> some View {
+        let position = "\(session.pageIndex + 1) / \(session.document?.pageCount ?? 0)"
+        return Button {
+            pageNumber = String(session.pageIndex + 1)
+            jumping = true
+        } label: {
+            Text(position)
+                .font(.subheadline.monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.45)
+                .frame(width: width - 2 * ReaderFloatingButtonStyle.horizontalPadding)
         }
-        .modifier(ReaderFloatingControls())
+        .disabled(session.document == nil)
+        .accessibilityLabel("跳转页面")
+        .accessibilityValue(position)
     }
 
     private func prepareExport(flattened: Bool) {
@@ -313,70 +338,62 @@ private enum PDFReadingBackground: String, CaseIterable {
 
 /// 按钮保持至少 44 点触摸区域，背景只包围按钮组，组外触摸直接交给 PDF。
 private struct ReaderFloatingControls: ViewModifier {
+    static let groupPadding: CGFloat = 4
+
     func body(content: Content) -> some View {
         content
             .labelStyle(.iconOnly)
             .buttonStyle(ReaderFloatingButtonStyle())
             .fixedSize()
-            .padding(4)
+            .padding(Self.groupPadding)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
             .shadow(color: .black.opacity(0.12), radius: 5, y: 2)
     }
 }
 
 private struct ReaderFloatingButtonStyle: ButtonStyle {
+    static let hitSize: CGFloat = 44
+    static let horizontalPadding: CGFloat = 8
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.body)
-            .padding(.horizontal, 8)
-            .frame(minWidth: 44, minHeight: 44)
+            .padding(.horizontal, Self.horizontalPadding)
+            .frame(minWidth: Self.hitSize, minHeight: Self.hitSize)
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.5 : 1)
     }
 }
 
-struct PageListView: View {
-    @ObservedObject var session: NotebookSession
+private struct PDFOutlineView: View {
     @Environment(\.dismiss) private var dismiss
-    @State private var snapshot: PadSaveSnapshot?
-    @State private var contents = false
+    let document: PDFDocument
+    let onSelect: (Int) -> Void
+
     var body: some View {
+        let rows = outlineRows()
         NavigationStack {
-            List {
-                if contents {
-                    ForEach(outlineRows(), id: \.index) { item in
-                        Button { session.go(to: item.page); dismiss() } label: {
-                            Text(item.title).padding(.leading, CGFloat(min(item.depth,8))*12)
-                        }
-                    }
+            Group {
+                if rows.isEmpty {
+                    ContentUnavailableView("此 PDF 没有目录", systemImage: "list.bullet")
                 } else {
-                ForEach(0..<(session.document?.pageCount ?? 0), id: \.self) { index in
-                    Button { session.go(to: index); dismiss() } label: {
-                        HStack {
-                            if let snapshot {
-                                PagePreview(snapshot: snapshot, storage: session.storage, index: index)
-                                    .id("\(session.revision)-\(index)")
-                            }
-                        Label("第 \(index+1) 页", systemImage: index == session.pageIndex ? "doc.fill" : "doc")
+                    List(rows, id: \.index) { row in
+                        Button {
+                            onSelect(row.page)
+                            dismiss()
+                        } label: {
+                            Text(row.title).padding(.leading, CGFloat(min(row.depth, 8)) * 12)
                         }
                     }
-                }.onMove { offsets, destination in
-                    guard let from = offsets.first else { return }
-                    session.movePage(from: from, to: destination > from ? destination-1 : destination)
                 }
-                }
-            }.navigationTitle(contents ? "PDF 目录" : "页面排序").toolbar {
-                Button(contents ? "页面" : "目录") { contents.toggle() }
-                if !contents && !session.isReadOnly { EditButton() }
             }
-            .task(id: session.revision) {
-                do { snapshot = try session.snapshot() } catch { session.error = error.localizedDescription }
-            }
+            .navigationTitle("PDF 目录")
+            .toolbar { Button("完成") { dismiss() } }
         }
     }
 
     private func outlineRows() -> [(index: Int, title: String, page: Int, depth: Int)] {
-        guard let document = session.document, let root = document.outlineRoot else { return [] }
+        guard let root = document.outlineRoot else { return [] }
         var rows: [(Int,String,Int,Int)] = [], stack = [(root,-1)], visited = Set<ObjectIdentifier>()
         while let (node,depth) = stack.popLast(), visited.count < 10_000 {
             guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
@@ -389,25 +406,6 @@ struct PageListView: View {
             }
         }
         return rows
-    }
-}
-
-private struct PagePreview: View {
-    let snapshot: PadSaveSnapshot
-    let storage: NotebookStorage
-    let index: Int
-    @State private var image: UIImage?
-    var body: some View {
-        Group {
-            if let image { Image(uiImage:image).resizable().scaledToFit() }
-            else { Image(systemName:"doc").foregroundStyle(.secondary) }
-        }.frame(width:64,height:88)
-        .task {
-            // 仅为可见行生成小图，离开行时释放，不缓存整本书的高分辨率页面。
-            guard let data = try? await storage.pageImages(snapshot, pages: [index], maximumDimension: 176)[index],
-                  !Task.isCancelled else { return }
-            image = UIImage(data:data)
-        }
     }
 }
 

@@ -1,16 +1,17 @@
 import SwiftUI
 import PDFKit
 import CryptoKit
+import ImageIO
 
-/// 封面只渲染第一页，串行后台读取；缓存限制在 12 MiB，不持有 PDFDocument。
+/// 串行生成第一页封面并缓存解码后的位图，避免反复切换标签时在主线程解码。
 actor DocumentCoverCache {
     static let shared = DocumentCoverCache()
     private static let byteLimit = 12 * 1024 * 1024
     private static let coverLimit = 100
-    private let cache = NSCache<NSString, NSData>()
+    private let cache = NSCache<NSString, CGImage>()
     private let retryAfter = NSCache<NSString, NSDate>()
     private let remoteDirectory = URL.cachesDirectory.appendingPathComponent("WebDAVCovers", isDirectory: true)
-    private var backfill: (id: UUID, task: Task<Data?, Never>)?
+    private var backfill: (id: UUID, task: Task<CGImage?, Never>)?
 
     init() {
         cache.totalCostLimit = Self.byteLimit
@@ -18,28 +19,28 @@ actor DocumentCoverCache {
         retryAfter.countLimit = Self.coverLimit
     }
 
-    func cover(_ url: URL) -> Data? {
+    func cover(_ url: URL) -> CGImage? {
         guard !Task.isCancelled else { return nil }
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        var result: Data?, error: NSError?
+        var result: CGImage?, error: NSError?
         NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &error) { target in
             guard !Task.isCancelled else { return }
             let values = try? target.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             let key = "\(url.absoluteString)|\(values?.contentModificationDate?.timeIntervalSince1970 ?? 0)|\(values?.fileSize ?? 0)" as NSString
-            if let cached = cache.object(forKey: key) { result = cached as Data; return }
+            if let cached = cache.object(forKey: key) { result = cached; return }
             result = autoreleasepool { Self.render(PDFDocument(url: target)) }
-            if let result, !Task.isCancelled { cache.setObject(result as NSData, forKey: key, cost: result.count) }
+            if let result, !Task.isCancelled { cacheImage(result, for: key) }
         }
         return Task.isCancelled ? nil : result
     }
 
-    func cover(_ entry: RecentWebDAVPDF) async -> Data? {
+    func cover(_ entry: RecentWebDAVPDF) async -> CGImage? {
         let key = Self.remoteKey(entry.url, connection: entry.connectionID)
         if let data = cachedCover(key) { return data }
         let previous = backfill?.task
         let id = UUID()
-        let task = Task(priority: .utility) { () -> Data? in
+        let task = Task(priority: .utility) { () -> CGImage? in
             // 旧记录逐个补齐。滚出屏幕的记录取消请求，不与打开正文抢带宽。
             _ = await previous?.value
             guard !Task.isCancelled else { return nil }
@@ -70,24 +71,32 @@ actor DocumentCoverCache {
         _ = store(pdf, key: Self.remoteKey(document.url, connection: connection))
     }
 
-    private func cachedCover(_ key: String) -> Data? {
-        if let cached = cache.object(forKey: key as NSString) { return cached as Data }
+    private func cachedCover(_ key: String) -> CGImage? {
+        if let cached = cache.object(forKey: key as NSString) { return cached }
         let file = remoteDirectory.appendingPathComponent(key + ".png")
-        guard let data = try? Data(contentsOf: file) else { return nil }
-        cache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
-        return data
+        guard let data = try? Data(contentsOf: file),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0,
+                [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+        cacheImage(image, for: key as NSString)
+        return image
     }
 
-    private func store(_ pdf: Data, key: String) -> Data? {
-        guard let data = autoreleasepool(invoking: { Self.render(PDFDocument(data: pdf)) }) else { return nil }
-        cache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
+    private func cacheImage(_ image: CGImage, for key: NSString) {
+        cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+    }
+
+    private func store(_ pdf: Data, key: String) -> CGImage? {
+        guard let image = autoreleasepool(invoking: { Self.render(PDFDocument(data: pdf)) }) else { return nil }
+        cacheImage(image, for: key as NSString)
         retryAfter.removeObject(forKey: key as NSString)
+        guard let data = UIImage(cgImage: image).pngData() else { return image }
         do {
             try FileManager.default.createDirectory(at: remoteDirectory, withIntermediateDirectories: true)
             try data.write(to: remoteDirectory.appendingPathComponent(key + ".png"), options: .atomic)
             trimRemoteCovers()
         } catch { /* 封面可重建，写入失败时仍能显示内存中的图像。 */ }
-        return data
+        return image
     }
 
     private func trimRemoteCovers() {
@@ -112,8 +121,8 @@ actor DocumentCoverCache {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func render(_ document: PDFDocument?) -> Data? {
-        guard let document, !document.isLocked, let page = document.page(at: 0),
+    private static func render(_ document: PDFDocument?) -> CGImage? {
+        guard let document, !document.isLocked, document.pageCount > 0, let page = document.page(at: 0),
               let reference = page.pageRef else { return nil }
         defer { withExtendedLifetime(document) {} }
         // 小型 CPU 位图不创建 PDFView 或手写画布。
@@ -130,8 +139,7 @@ actor DocumentCoverCache {
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         PreviewPageDrawing.draw(page, reference: reference, crop: box, in: context)
-        guard let image = context.makeImage() else { return nil }
-        return UIImage(cgImage: image).pngData()
+        return context.makeImage()
     }
 }
 
@@ -142,7 +150,7 @@ struct DocumentCoverView: View {
     var revision = 0
     var detail: String?
     var webDAV: RecentWebDAVPDF?
-    @State private var image: UIImage?
+    @State private var image: CGImage?
 
     private struct Request: Equatable {
         let url: URL?
@@ -154,7 +162,7 @@ struct DocumentCoverView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 8).fill(Color(uiColor: .secondarySystemBackground))
                 if let image {
-                    Image(uiImage: image).resizable().scaledToFit().padding(6)
+                    Image(decorative: image, scale: 1).resizable().scaledToFit().padding(6)
                 } else {
                     Image(systemName: folder ? "folder.fill" : "doc.richtext")
                         .font(.system(size: 42)).foregroundStyle(.secondary)
@@ -166,16 +174,16 @@ struct DocumentCoverView: View {
             if let detail { Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
         }
         .contentShape(Rectangle())
-        .task(id: Request(url: url, webDAV: webDAV, revision: revision)) {
+        .task(id: Request(url: url, webDAV: webDAV, revision: revision), priority: .utility) {
             guard !folder else { return }
-            let data: Data?
-            if let webDAV { data = await DocumentCoverCache.shared.cover(webDAV) }
-            else if let url { data = await DocumentCoverCache.shared.cover(url) }
-            else { data = nil }
+            let cover: CGImage?
+            if let webDAV { cover = await DocumentCoverCache.shared.cover(webDAV) }
+            else if let url { cover = await DocumentCoverCache.shared.cover(url) }
+            else { cover = nil }
             guard !Task.isCancelled else { return }
-            image = data.flatMap(UIImage.init(data:))
+            image = cover
         }
-        // 离开可见网格后释放解码图像；再次出现可从有上限的压缩缓存恢复。
+        // 网格离屏即释放视图自己的引用，已解码封面仍可从有上限的缓存恢复。
         .onDisappear { image = nil }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)

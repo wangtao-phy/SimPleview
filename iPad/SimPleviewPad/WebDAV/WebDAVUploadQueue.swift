@@ -41,6 +41,12 @@ actor WebDAVUploadQueue {
         self.recovery = recovery
     }
 
+    func restoreConnection() {
+        // 激活应用时从后台队列读取钥匙串，避免首屏等待系统服务。
+        let configuration = try? WebDAVKeychain.load()
+        use(configuration.map { WebDAVClient(configuration: $0) })
+    }
+
     /// 改密码可以继续同步同一账号的草稿；切换账号或移除连接立即停止旧队列。
     func use(_ newClient: WebDAVClient?) {
         let previous = client?.configuration, next = newClient?.configuration

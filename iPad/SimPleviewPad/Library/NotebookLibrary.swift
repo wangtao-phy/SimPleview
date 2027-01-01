@@ -1,7 +1,7 @@
 import SwiftUI
 import PDFKit
 
-struct LibraryEntry: Identifiable, Sendable {
+struct LibraryEntry: Identifiable, Equatable, Sendable {
     let url: URL
     let folder: Bool
     var id: URL { url }
@@ -9,47 +9,85 @@ struct LibraryEntry: Identifiable, Sendable {
 }
 
 @MainActor final class NotebookLibrary: ObservableObject {
-    @Published private(set) var root: URL
+    @Published private(set) var root = URL.documentsDirectory.appendingPathComponent("SimPleview 笔记", isDirectory: true)
+    @Published private(set) var isReady = false
     @Published var revision = 0
     @Published var error: String?
-    private var scoped: URL?
+    private var scoped: DirectoryAccess?
+    private static let libraryKey = "padLibraryBookmark"
     private static let importKey = "padImportedPDFBookmarks"
-    private var importedBookmarks = UserDefaults.standard.array(forKey: importKey) as? [Data] ?? []
-    deinit { scoped?.stopAccessingSecurityScopedResource() }
-    init() {
-        root = URL.documentsDirectory.appendingPathComponent("SimPleview 笔记", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: URL.documentsDirectory.appendingPathComponent("恢复的笔记",isDirectory:true), withIntermediateDirectories:true)
-            if let bookmark = UserDefaults.standard.data(forKey: "padLibraryBookmark") {
-                var stale = false
-                let url = try URL(resolvingBookmarkData: bookmark, options: [], bookmarkDataIsStale: &stale)
-                guard url.startAccessingSecurityScopedResource() else { throw PadError.message("笔记目录访问权限失效，请重新选择目录。") }
-                scoped = url; root = url
-                if stale { UserDefaults.standard.set(try url.bookmarkData(options: .minimalBookmark), forKey: "padLibraryBookmark") }
-            }
-        } catch { self.error = error.localizedDescription }
+    private lazy var importedBookmarks = UserDefaults.standard.array(forKey: Self.importKey) as? [Data] ?? []
+
+    private final class DirectoryAccess: Sendable {
+        let url: URL
+        init?(_ url: URL) {
+            guard url.startAccessingSecurityScopedResource() else { return nil }
+            self.url = url
+        }
+        deinit { url.stopAccessingSecurityScopedResource() }
     }
+
+    func prepare() async {
+        guard !isReady else { return }
+        // 先显示书架框架。恢复文件提供器权限和创建默认目录都不占用首帧。
+        let bookmark = UserDefaults.standard.data(forKey: Self.libraryKey)
+        let startup = Task.detached(priority: .utility) { [root] () -> (DirectoryAccess?, Data?) in
+            let manager = FileManager.default
+            try manager.createDirectory(at: root, withIntermediateDirectories: true)
+            try manager.createDirectory(at: URL.documentsDirectory.appendingPathComponent("恢复的笔记", isDirectory: true),
+                                        withIntermediateDirectories: true)
+            try Task.checkCancellation()
+            guard let bookmark else { return (nil, nil) }
+            var stale = false
+            let url = try URL(resolvingBookmarkData: bookmark, options: [], bookmarkDataIsStale: &stale)
+            guard let access = DirectoryAccess(url) else {
+                throw PadError.message("笔记目录访问权限失效，请重新选择目录。")
+            }
+            let renewal = stale ? try? url.bookmarkData(options: .minimalBookmark) : nil
+            return (access, renewal)
+        }
+        do {
+            let (access, renewal) = try await withTaskCancellationHandler { try await startup.value } onCancel: { startup.cancel() }
+            guard !Task.isCancelled, !isReady else { return }
+            if let access { scoped = access; root = access.url }
+            if let renewal { UserDefaults.standard.set(renewal, forKey: Self.libraryKey) }
+        } catch {
+            guard !Task.isCancelled, !isReady else { return }
+            self.error = error.localizedDescription
+        }
+        isReady = true
+    }
+
     func selectRoot(_ url: URL) {
-        let accessed = url.startAccessingSecurityScopedResource()
+        let access = DirectoryAccess(url)
         do {
             let bookmark = try url.bookmarkData(options: .minimalBookmark)
             _ = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
-            scoped?.stopAccessingSecurityScopedResource()
-            scoped = accessed ? url : nil
+            scoped = access
             root = url
-            UserDefaults.standard.set(bookmark, forKey: "padLibraryBookmark"); revision += 1
+            UserDefaults.standard.set(bookmark, forKey: Self.libraryKey)
+            revision += 1
         } catch {
-            if accessed { url.stopAccessingSecurityScopedResource() }
             self.error = error.localizedDescription
         }
     }
-    func entries(in directory: URL) throws -> [LibraryEntry] {
-        try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)
-            .compactMap { url in
+    func entries(in directory: URL) async throws -> [LibraryEntry] {
+        // iCloud 与文件提供器可能长时间等待目录元数据，枚举和排序都放到后台。
+        let scan = Task.detached(priority: .utility) { [scoped] in
+            defer { withExtendedLifetime(scoped) {} }
+            try Task.checkCancellation()
+            let urls = try FileManager.default.contentsOfDirectory(at: directory,
+                includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)
+            let entries = try urls.compactMap { url -> LibraryEntry? in
+                try Task.checkCancellation()
                 let folder = try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
                 return folder || url.pathExtension.lowercased() == "pdf" ? LibraryEntry(url: url, folder: folder) : nil
-            }.sorted { a,b in a.folder != b.folder ? a.folder : a.title.localizedStandardCompare(b.title) == .orderedAscending }
+            }
+            return entries.sorted {
+                $0.folder != $1.folder ? $0.folder : $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        }
+        return try await withTaskCancellationHandler { try await scan.value } onCancel: { scan.cancel() }
     }
     private func destination(name: String, in directory: URL, folder: Bool) throws -> URL {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)

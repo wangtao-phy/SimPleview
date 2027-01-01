@@ -8,18 +8,26 @@ struct LibraryView: View {
     var body: some View {
         TabView {
             NavigationStack {
-                LibraryFolderView(library: library, directory: library.root)
-                    .id(library.root)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarLeading) {
-                            Button("选择笔记目录", systemImage: "folder.badge.gearshape") { chooseFolder = true }
-                        }
-                        ToolbarItem(placement: .topBarLeading) {
-                            NavigationLink("恢复的笔记") {
-                                LibraryFolderView(library: library, directory: URL.documentsDirectory.appendingPathComponent("恢复的笔记", isDirectory: true))
-                            }
-                        }
+                Group {
+                    if library.isReady {
+                        LibraryFolderView(library: library, directory: library.root).id(library.root)
+                    } else {
+                        ProgressView("正在读取笔记…")
+                            .navigationTitle(library.root.lastPathComponent)
                     }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("选择笔记目录", systemImage: "folder.badge.gearshape") { chooseFolder = true }
+                            .disabled(!library.isReady)
+                    }
+                    ToolbarItem(placement: .topBarLeading) {
+                        NavigationLink("恢复的笔记") {
+                            LibraryFolderView(library: library, directory: URL.documentsDirectory.appendingPathComponent("恢复的笔记", isDirectory: true))
+                        }
+                        .disabled(!library.isReady)
+                    }
+                }
             }
             .tabItem { Label("笔记本", systemImage: "books.vertical") }
             NavigationStack { RecentPDFView(store: recentPDFs, library: library) }
@@ -27,6 +35,7 @@ struct LibraryView: View {
             WebDAVBrowserView(recentPDFs: recentPDFs)
                 .tabItem { Label("WebDAV", systemImage: "externaldrive.connected.to.line.below") }
         }
+        .task { await library.prepare() }
         .fileImporter(isPresented: $chooseFolder, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let url): library.selectRoot(url)
@@ -43,6 +52,8 @@ struct LibraryFolderView: View {
     @ObservedObject var library: NotebookLibrary
     let directory: URL
     @State private var entries: [LibraryEntry] = []
+    @State private var loaded = false
+    @State private var latestRefresh: UUID?
     @StateObject private var fileOpening = OriginalFileOpening()
     @State private var create = false
     @State private var folder = false
@@ -54,7 +65,9 @@ struct LibraryFolderView: View {
     @State private var deleting: LibraryEntry?
     var body: some View {
         ScrollView {
-            if entries.isEmpty {
+            if !loaded {
+                ProgressView("正在读取笔记…").padding(24)
+            } else if entries.isEmpty {
                 ContentUnavailableView("还没有笔记", systemImage: "book.closed", description: Text("创建笔记本，或导入 PDF 副本作为笔记。"))
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 140, maximum: 200), spacing: 20)], spacing: 20) {
@@ -89,12 +102,12 @@ struct LibraryFolderView: View {
                     Button("新建笔记本", systemImage: "book.badge.plus") { name = ""; folder = false; create = true }
                     Button("新建文件夹", systemImage: "folder.badge.plus") { name = ""; folder = true; create = true }
                     Button("导入 PDF 副本", systemImage: "square.and.arrow.down") { importing = true }
-                    Button("刷新", systemImage: "arrow.clockwise") { refresh() }
+                    Button("刷新", systemImage: "arrow.clockwise") { Task { await refresh() } }
                 } label: { Label("添加", systemImage: "plus") }
             }
         }
-        .task(id: library.revision) { refresh() }
-        .refreshable { refresh() }
+        .task(id: library.revision) { await refresh() }
+        .refreshable { await refresh() }
         .sheet(isPresented: $create) {
             NavigationStack {
                 Form {
@@ -118,9 +131,8 @@ struct LibraryFolderView: View {
         .fileImporter(isPresented: $importing, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
             do { for url in try result.get() { try library.importPDF(url, into: directory) } }
             catch { library.error = error.localizedDescription }
-            refresh()
         }
-        .fullScreenCover(item: $fileOpening.opened, onDismiss: { library.revision += 1; refresh() }) { entry in
+        .fullScreenCover(item: $fileOpening.opened, onDismiss: { library.revision += 1 }) { entry in
             NotebookReaderView(url: entry.url)
         }
         .alert("重命名", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
@@ -145,8 +157,20 @@ struct LibraryFolderView: View {
             }
         }
     }
-    private func refresh() {
-        do { entries = try library.entries(in: directory) } catch { library.error = error.localizedDescription }
+    private func refresh() async {
+        let request = UUID()
+        let revision = library.revision
+        latestRefresh = request
+        do {
+            let updated = try await library.entries(in: directory)
+            guard !Task.isCancelled, latestRefresh == request, revision == library.revision else { return }
+            if entries != updated { entries = updated }
+            if !loaded { loaded = true }
+        } catch {
+            guard !Task.isCancelled, latestRefresh == request, revision == library.revision else { return }
+            loaded = true
+            library.error = error.localizedDescription
+        }
     }
     private func perform(_ action: () throws -> Void) {
         do { try action() } catch { library.error = error.localizedDescription }
@@ -162,6 +186,7 @@ struct RecentPDFView: View {
     @State private var imports: [LibraryEntry]?
     @State private var scannedRevision: Int?
     @State private var opened: ReaderFile?
+    @State private var openingOriginal = false
 
     private enum Category: String, CaseIterable {
         case files = "iCloud 与本机"
@@ -183,6 +208,7 @@ struct RecentPDFView: View {
     private struct ImportRequest: Equatable {
         let category: Category
         let revision: Int
+        let libraryReady: Bool
     }
 
     var body: some View {
@@ -195,7 +221,9 @@ struct RecentPDFView: View {
             .padding(.horizontal, 20)
 
             ScrollView {
-                if category == .imported && imports == nil {
+                if category != .imported && !store.isLoaded {
+                    ProgressView("正在读取打开记录…").padding(24)
+                } else if category == .imported && imports == nil {
                     ProgressView("正在读取导入文件…").padding(24)
                 } else if let emptyMessage {
                     ContentUnavailableView(emptyMessage.title, systemImage: "doc", description: Text(emptyMessage.hint))
@@ -225,15 +253,16 @@ struct RecentPDFView: View {
             OriginalPDFPicker { opening.didSelect($0) }
         }
         .fullScreenCover(item: $opening.opened, onDismiss: { coverRevision += 1 }) { entry in
-            NotebookReaderView(url: entry.url, onOpened: { store.record(entry.url) })
+            NotebookReaderView(url: entry.url, onOpened: { Task { await store.record(entry.url) } })
         }
         .fullScreenCover(item: $opened, onDismiss: { coverRevision += 1 }) { file in
             switch file {
-            case .webDAV(let document): NotebookReaderView(webDAV: document, onOpened: { store.record(document) })
+            case .webDAV(let document): NotebookReaderView(webDAV: document, onOpened: { Task { await store.record(document) } })
             case .imported(let entry): NotebookReaderView(url: entry.url)
             }
         }
-        .task(id: ImportRequest(category: category, revision: library.revision)) {
+        .task { await store.load() }
+        .task(id: ImportRequest(category: category, revision: library.revision, libraryReady: library.isReady)) {
             if category == .imported && scannedRevision != library.revision { await loadImports() }
         }
         .alert("文件记录", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
@@ -242,6 +271,7 @@ struct RecentPDFView: View {
     }
 
     private func loadImports() async {
+        guard library.isReady else { return }
         let revision = library.revision
         if let files = try? await library.importedPDFs(), !Task.isCancelled, revision == library.revision {
             imports = files
@@ -260,13 +290,20 @@ struct RecentPDFView: View {
 
     private var originalCovers: some View {
         ForEach(store.entries) { entry in
-            let url = try? store.url(for: entry)
             Button {
-                if let url { opening.opened = LibraryEntry(url: url, folder: false) }
-                else { store.error = "此文件暂时无法访问，请通过“打开文件”重新选择。" }
+                guard !openingOriginal else { return }
+                openingOriginal = true
+                Task {
+                    defer { openingOriginal = false }
+                    do {
+                        let url = try await store.resolveOriginal(entry)
+                        opening.opened = LibraryEntry(url: url, folder: false)
+                    } catch {
+                        store.error = "此文件暂时无法访问，请通过“打开文件”重新选择。"
+                    }
+                }
             } label: {
-                DocumentCoverView(url: url, title: entry.title, revision: coverRevision,
-                                  detail: url.map { store.sourceTitle(for: entry, url: $0) })
+                RecentOriginalCover(entry: entry, revision: coverRevision, store: store)
             }
             .buttonStyle(.plain)
             .contextMenu { Button("移除记录", systemImage: "clock.badge.xmark") { store.remove(entry) } }
@@ -294,6 +331,21 @@ struct RecentPDFView: View {
             }
             .buttonStyle(.plain)
         }
+    }
+}
+
+private struct RecentOriginalCover: View {
+    let entry: RecentPDF
+    let revision: Int
+    let store: RecentPDFStore
+    @State private var location: RecentPDFStore.FileLocation?
+
+    var body: some View {
+        DocumentCoverView(url: location?.url, title: entry.title, revision: revision, detail: location?.source)
+            .task(id: entry.bookmark) {
+                let loaded = await store.coverLocation(for: entry)
+                if !Task.isCancelled { location = loaded }
+            }
     }
 }
 
@@ -360,8 +412,12 @@ struct FolderDestinationView: View {
         .navigationTitle(directory.lastPathComponent)
         .toolbar { Button("移入此文件夹") { select(directory) } }
         .task {
-            do { folders = try library.entries(in: directory).filter(\.folder) }
-            catch { library.error = error.localizedDescription }
+            do {
+                let entries = try await library.entries(in: directory)
+                if !Task.isCancelled { folders = entries.filter(\.folder) }
+            } catch {
+                if !Task.isCancelled { library.error = error.localizedDescription }
+            }
         }
     }
 }

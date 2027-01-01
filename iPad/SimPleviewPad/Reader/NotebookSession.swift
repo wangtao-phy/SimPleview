@@ -346,16 +346,6 @@ final class NotebookSession: ObservableObject {
         record(undo: { $0.setPage(page, drawing: drawing, at: index, present: true) },
                redo: { $0.setPage(page, drawing: drawing, at: index, present: false) })
     }
-    func movePage(from: Int, to: Int) {
-        guard !isReadOnly, let document, from != to, to >= 0, to < document.pageCount, let page = document.page(at: from) else { return }
-        reorder(page, to: to)
-        record(undo: { $0.reorder(page, to: from) }, redo: { $0.reorder(page, to: to) })
-    }
-    private func reorder(_ page: PDFPage, to index: Int) {
-        guard let document, page.document === document else { return }
-        document.removePage(at: document.index(for: page)); document.insert(page, at: index)
-        changed(backgroundChanged: true); go(to: index)
-    }
     private func insert(_ page: PDFPage, drawing: PKDrawing, at index: Int) {
         setPage(page, drawing: drawing, at: index, present: true)
         record(undo: { $0.setPage(page, drawing: drawing, at: index, present: false) },
