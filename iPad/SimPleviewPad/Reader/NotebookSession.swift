@@ -25,7 +25,11 @@ final class NotebookSession: ObservableObject {
     // 弹窗关闭会清空 error；打开失败的页面仍需保留原因和重试入口，不能
     // 因为用户点了“好”就重新显示一个没有任务在执行的加载指示器。
     @Published private(set) var openingFailure: String?
-    @Published var pageIndex = 0
+    @Published var pageIndex = 0 {
+        didSet {
+            if pageIndex != oldValue, document != nil, !isClosed { scheduleReadingPositionSave() }
+        }
+    }
     @Published var writing = false
     @Published var adjustingInk = false
     @Published var pageTurning = PageTurning(rawValue: UserDefaults.standard.string(forKey: "padPageTurning") ?? "") ?? .continuous {
@@ -74,15 +78,26 @@ final class NotebookSession: ObservableObject {
     private var initialPreviewData: Data?
     private var debounce: Task<Void, Never>?
     private var saveTask: Task<Bool, Never>?
+    private let readingPositionKey: String
+    private var readingPositionSave: Task<Void, Never>?
     private var hasScope = false
     private var isOpening = false
     private var isClosed = false
     var dirty: Bool { revision != savedRevision }
 
-    init(url: URL) { self.url = url; webDAV = nil }
-    init(webDAV: WebDAVDocument) { url = webDAV.url; self.webDAV = webDAV }
+    init(url: URL) {
+        self.url = url
+        webDAV = nil
+        readingPositionKey = ReadingPositions.key(for: url)
+    }
+    init(webDAV: WebDAVDocument) {
+        url = webDAV.url
+        self.webDAV = webDAV
+        readingPositionKey = ReadingPositions.key(for: url, webDAV: webDAV)
+    }
     deinit {
         debounce?.cancel()
+        readingPositionSave?.cancel()
         if hasScope { url.stopAccessingSecurityScopedResource() }
     }
 
@@ -130,6 +145,8 @@ final class NotebookSession: ObservableObject {
             }
             if !nativeRendering { softwareRenderer = SoftwarePageRenderer(data: data) }
             self.version = version
+            // 发布文档前确定初始页码，让两种渲染器第一次布局就有正确的目标。
+            pageIndex = ReadingPositions.page(for: readingPositionKey, count: prepared.document.pageCount)
             document = prepared.document
             error = nil
             if let webDAV {
@@ -266,6 +283,7 @@ final class NotebookSession: ObservableObject {
             guard await save() else { return false }
             await Task.yield()
         }
+        saveReadingPosition()
         isClosed = true
         // 正在协调读取时由 open 的 defer 归还权限，避免过早撤销文件访问。
         if !isOpening, hasScope { url.stopAccessingSecurityScopedResource(); hasScope = false }
@@ -295,10 +313,34 @@ final class NotebookSession: ObservableObject {
         return number - 1
     }
 
-    func go(to index: Int) {
-        guard let document, let page = document.page(at: index) else { return }
+    private func scheduleReadingPositionSave() {
+        readingPositionSave?.cancel()
+        // 连续滚动可能跨过多页，将写入合并为一次。退出和进入后台时另行立即结算。
+        readingPositionSave = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+            self?.saveReadingPosition()
+        }
+    }
+
+    func saveReadingPosition() {
+        guard let task = readingPositionSave else { return }
+        task.cancel()
+        readingPositionSave = nil
+        guard let count = document?.pageCount, (0..<count).contains(pageIndex) else { return }
+        ReadingPositions.record(pageIndex, for: readingPositionKey)
+    }
+
+    func go(to index: Int, annotationBounds: CGRect? = nil) {
+        guard let document, (0..<document.pageCount).contains(index), let page = document.page(at: index) else { return }
         if pageIndex != index { pageIndex = index }
-        if pdfView?.displayMode == .singlePageContinuous { pdfView?.go(to: page) }
+        if let pdfView, pdfView.displayMode == .singlePageContinuous {
+            // PDFKit 单独定位矩形时只做最小滚动，目标可能露在邻页边缘，页码仍停在邻页。
+            if annotationBounds == nil || pdfView.currentPage !== page { pdfView.go(to: page) }
+            let visibleBounds = annotationBounds?.intersection(page.bounds(for: .cropBox))
+            if let visibleBounds, !visibleBounds.isEmpty {
+                pdfView.go(to: visibleBounds, on: page)
+            }
+        }
     }
     func insertPage() {
         guard !isReadOnly, let document, let currentPage = document.page(at: pageIndex) else { return }

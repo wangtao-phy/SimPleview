@@ -2,8 +2,11 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct LibraryView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var library = NotebookLibrary()
+    @ObservedObject private var archive = PadRecordArchive.shared
     @State private var chooseFolder = false
+    @State private var showsSettings = false
     @StateObject private var recentPDFs = RecentPDFStore()
     var body: some View {
         TabView {
@@ -27,6 +30,9 @@ struct LibraryView: View {
                         }
                         .disabled(!library.isReady)
                     }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("书架设置", systemImage: "gearshape") { showsSettings = true }
+                    }
                 }
             }
             .tabItem { Label("笔记本", systemImage: "books.vertical") }
@@ -35,7 +41,29 @@ struct LibraryView: View {
             WebDAVBrowserView(recentPDFs: recentPDFs)
                 .tabItem { Label("WebDAV", systemImage: "externaldrive.connected.to.line.below") }
         }
-        .task { await library.prepare() }
+        .task {
+            async let history: Void = recentPDFs.load()
+            async let records: Void = archive.restoreLocation()
+            await library.prepare()
+            await history
+            await records
+        }
+        .onChange(of: archive.restoreRevision) {
+            recentPDFs.restoreArchive()
+            Task { await library.restoreArchive() }
+        }
+        .onChange(of: library.isReady) { _, ready in
+            if ready { Task { await library.restoreArchive() } }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .inactive, archive.location != nil else { return }
+            let activity = PDFSaveActivity()
+            Task {
+                defer { activity.end() }
+                await archive.flush()
+            }
+        }
+        .sheet(isPresented: $showsSettings) { PadArchiveSettings(archive: archive) }
         .fileImporter(isPresented: $chooseFolder, allowedContentTypes: [.folder]) { result in
             switch result {
             case .success(let url): library.selectRoot(url)
@@ -48,12 +76,52 @@ struct LibraryView: View {
     }
 }
 
+private struct PadArchiveSettings: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var archive: PadRecordArchive
+    @State private var choosing = false
+    @State private var selectionError: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent("记录目录", value: archive.location ?? "本机")
+                    Button("选择记录目录", systemImage: "folder") { choosing = true }
+                    if archive.location != nil {
+                        Button("立即写入记录", systemImage: "arrow.clockwise") { Task { await archive.flush() } }
+                        Button("使用本机存储") { Task { await archive.useLocalStorage() } }
+                    }
+                } footer: {
+                    Text("在 iCloud Drive 中选择 Documents 或 SimPleview 文件夹，会使用 SimPleview/iPad 保存阅读进度、打开记录和封面。也可以直接选择其他目录。重装后重新选择同一个文件夹即可读取记录。")
+                }
+                .disabled(archive.working)
+
+                if archive.working { ProgressView("正在读取记录…") }
+                if let selectionError { Text(selectionError).foregroundStyle(.secondary) }
+                if let failure = archive.failure { Text(failure).foregroundStyle(.secondary) }
+            }
+            .navigationTitle("书架设置")
+            .toolbar { Button("完成") { dismiss() } }
+        }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
+            selectionError = nil
+            switch result {
+            case .success(let url): Task { await archive.chooseLocation(url) }
+            case .failure(let error):
+                if (error as? CocoaError)?.code != .userCancelled { selectionError = error.localizedDescription }
+            }
+        }
+    }
+}
+
 struct LibraryFolderView: View {
     @ObservedObject var library: NotebookLibrary
     let directory: URL
     @State private var entries: [LibraryEntry] = []
     @State private var loaded = false
     @State private var latestRefresh: UUID?
+    @State private var lastScan: (revision: Int, time: ContinuousClock.Instant)?
     @StateObject private var fileOpening = OriginalFileOpening()
     @State private var create = false
     @State private var folder = false
@@ -106,7 +174,12 @@ struct LibraryFolderView: View {
                 } label: { Label("添加", systemImage: "plus") }
             }
         }
-        .task(id: library.revision) { await refresh() }
+        .task(id: library.revision) {
+            // 保留当前网格。短时间切回时沿用目录快照，手动刷新不受此限制。
+            if let lastScan, lastScan.revision == library.revision,
+               lastScan.time.duration(to: .now) < .seconds(30) { return }
+            await refresh()
+        }
         .refreshable { await refresh() }
         .sheet(isPresented: $create) {
             NavigationStack {
@@ -164,6 +237,7 @@ struct LibraryFolderView: View {
         do {
             let updated = try await library.entries(in: directory)
             guard !Task.isCancelled, latestRefresh == request, revision == library.revision else { return }
+            lastScan = (revision, .now)
             if entries != updated { entries = updated }
             if !loaded { loaded = true }
         } catch {
@@ -341,8 +415,12 @@ private struct RecentOriginalCover: View {
     @State private var location: RecentPDFStore.FileLocation?
 
     var body: some View {
-        DocumentCoverView(url: location?.url, title: entry.title, revision: revision, detail: location?.source)
+        let cached = store.cachedCoverLocation(for: entry)
+        let available = cached ?? location
+        DocumentCoverView(url: available?.url, title: entry.title, revision: revision,
+                          detail: available?.source ?? (entry.isInICloud == true ? "iCloud" : "文件"))
             .task(id: entry.bookmark) {
+                guard cached == nil else { return }
                 let loaded = await store.coverLocation(for: entry)
                 if !Task.isCancelled { location = loaded }
             }

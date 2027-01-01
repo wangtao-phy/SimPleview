@@ -14,6 +14,7 @@ struct LibraryEntry: Identifiable, Equatable, Sendable {
     @Published var revision = 0
     @Published var error: String?
     private var scoped: DirectoryAccess?
+    private var loadedBookmark: Data?
     private static let libraryKey = "padLibraryBookmark"
     private static let importKey = "padImportedPDFBookmarks"
     private lazy var importedBookmarks = UserDefaults.standard.array(forKey: Self.importKey) as? [Data] ?? []
@@ -51,8 +52,10 @@ struct LibraryEntry: Identifiable, Equatable, Sendable {
             guard !Task.isCancelled, !isReady else { return }
             if let access { scoped = access; root = access.url }
             if let renewal { UserDefaults.standard.set(renewal, forKey: Self.libraryKey) }
+            loadedBookmark = renewal ?? bookmark
         } catch {
             guard !Task.isCancelled, !isReady else { return }
+            loadedBookmark = bookmark
             self.error = error.localizedDescription
         }
         isReady = true
@@ -66,6 +69,8 @@ struct LibraryEntry: Identifiable, Equatable, Sendable {
             scoped = access
             root = url
             UserDefaults.standard.set(bookmark, forKey: Self.libraryKey)
+            loadedBookmark = bookmark
+            PadRecordArchive.shared.changed(.notebookDirectory)
             revision += 1
         } catch {
             self.error = error.localizedDescription
@@ -189,6 +194,19 @@ struct LibraryEntry: Identifiable, Equatable, Sendable {
 
     private func persistImports() {
         UserDefaults.standard.set(importedBookmarks, forKey: Self.importKey)
+        PadRecordArchive.shared.changed(.imported)
+    }
+
+    func restoreArchive() async {
+        let restored = UserDefaults.standard.array(forKey: Self.importKey) as? [Data] ?? []
+        if importedBookmarks != restored {
+            importedBookmarks = restored
+            revision += 1
+        }
+        if isReady, UserDefaults.standard.data(forKey: Self.libraryKey) != loadedBookmark {
+            isReady = false
+            await prepare()
+        }
     }
 
     private nonisolated static func resolveImport(_ data: Data) -> URL? {

@@ -12,6 +12,7 @@ struct PadPDFView: UIViewControllerRepresentable {
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
         view.backgroundColor = .secondarySystemBackground
+        view.isLayingOutPage = true
         view.pageOverlayViewProvider = context.coordinator
         view.document = session.document
         session.pdfView = view
@@ -200,7 +201,7 @@ struct PadPDFView: UIViewControllerRepresentable {
                   let page = view.page(for: point, nearest: false),
                   let annotation = page.annotation(at: view.convert(point, to: page)),
                   annotation.shouldDisplay,
-                  ["Highlight", "Underline", "StrikeOut", "Squiggly", "Ink", "Text", "FreeText", "Square", "Circle", "Line", "Polygon", "PolyLine", "Stamp", "Caret"].contains(annotation.type ?? "") else { return nil }
+                  ReaderAnnotationKind(rawValue: annotation.type ?? "") != nil else { return nil }
             // 链接与表单控件继续由 PDFKit 处理，不把它们当成可删除的阅读标注。
             return (page, annotation)
         }

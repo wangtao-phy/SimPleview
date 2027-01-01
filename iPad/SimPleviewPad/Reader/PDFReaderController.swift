@@ -11,6 +11,7 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
     private let session: NotebookSession
     private var softwarePages: [Int: UIHostingController<SoftwareBookPage>] = [:]
     private var displayedIndex: Int?
+    private var needsInitialPosition = true
     private var bookViewport: CGRect?
     private var fittedPageIDs: [ObjectIdentifier] = []
     private var continuousLayout: ContinuousLayout?
@@ -91,6 +92,15 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if needsInitialPosition, !view.bounds.isEmpty {
+            needsInitialPosition = false
+            if session.pageTurning == .continuous, let pdfView {
+                // 原生连续模式要等视口有尺寸再定位，避免初次布局的第一页通知覆盖阅读进度。
+                pdfView.layoutIfNeeded()
+                session.go(to: session.pageIndex)
+                pdfView.isLayingOutPage = false
+            }
+        }
         guard session.pageTurning == .curl, bookViewport != view.bounds else { return }
         // 旋转或调整窗口大小时，旧手势对应的纸角已经失效。
         let wasDouble = bookViewport.map { $0.width > $0.height }

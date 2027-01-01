@@ -99,6 +99,7 @@ struct NotebookReaderView: View {
             if ready { onOpened?() }
         }
         .onChange(of: scenePhase) { _, phase in
+            if phase != .active { session.saveReadingPosition() }
             guard phase == .inactive,
                   session.dirty || session.webDAVStatus == .pending || session.webDAVStatus == .uploading else { return }
             let activity = PDFSaveActivity()
@@ -128,7 +129,7 @@ struct NotebookReaderView: View {
         } message: { Text("本页内容和手写笔迹将一同删除。") }
         .sheet(isPresented: $showsOutline) {
             if let document = session.document {
-                PDFOutlineView(document: document) { session.go(to: $0) }
+                PDFNavigationView(document: document, session: session)
             }
         }
         .sheet(isPresented: $searching) { PDFSearchView(session: session) }
@@ -305,7 +306,7 @@ struct NotebookReaderView: View {
 }
 
 /// 先完成本机写入，再用 iPadOS 给的短时机会同步。到期后持久队列仍可恢复。
-@MainActor private final class PDFSaveActivity {
+@MainActor final class PDFSaveActivity {
     private var identifier = UIBackgroundTaskIdentifier.invalid
 
     init() {
@@ -365,30 +366,77 @@ private struct ReaderFloatingButtonStyle: ButtonStyle {
     }
 }
 
-private struct PDFOutlineView: View {
+private struct PDFNavigationView: View {
+    private enum Section { case outline, annotations }
+
     @Environment(\.dismiss) private var dismiss
     let document: PDFDocument
-    let onSelect: (Int) -> Void
+    let session: NotebookSession
+    @State private var section = Section.outline
+    @State private var annotations: [ReaderAnnotation]?
 
     var body: some View {
-        let rows = outlineRows()
         NavigationStack {
-            Group {
-                if rows.isEmpty {
-                    ContentUnavailableView("此 PDF 没有目录", systemImage: "list.bullet")
-                } else {
-                    List(rows, id: \.index) { row in
-                        Button {
-                            onSelect(row.page)
-                            dismiss()
-                        } label: {
-                            Text(row.title).padding(.leading, CGFloat(min(row.depth, 8)) * 12)
+            VStack(spacing: 0) {
+                Picker("查看内容", selection: $section) {
+                    Text("目录").tag(Section.outline)
+                    Text("标注").tag(Section.annotations)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.bottom, 8)
+
+                if section == .outline { outlineList }
+                else { annotationList }
+            }
+            .navigationTitle(section == .outline ? "PDF 目录" : "PDF 标注")
+            .toolbar { Button("完成") { dismiss() } }
+            .task(id: section) {
+                guard section == .annotations, annotations == nil else { return }
+                let rows = await session.annotationIndex()
+                if !Task.isCancelled { annotations = rows }
+            }
+        }
+    }
+
+    @ViewBuilder private var outlineList: some View {
+        let rows = outlineRows()
+        if rows.isEmpty {
+            ContentUnavailableView("此 PDF 没有目录", systemImage: "list.bullet")
+        } else {
+            List(rows, id: \.index) { row in
+                Button {
+                    session.go(to: row.page)
+                    dismiss()
+                } label: {
+                    Text(row.title).padding(.leading, CGFloat(min(row.depth, 8)) * 12)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var annotationList: some View {
+        if let annotations {
+            if annotations.isEmpty {
+                ContentUnavailableView("此 PDF 暂无标注", systemImage: "highlighter")
+            } else {
+                List(annotations) { annotation in
+                    Button {
+                        session.annotationsVisible = true
+                        session.go(to: annotation.page, annotationBounds: annotation.bounds)
+                        dismiss()
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("\(annotation.kind.title) · 第 \(annotation.page + 1) 页")
+                            if let excerpt = annotation.excerpt {
+                                Text(excerpt).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                            }
                         }
                     }
                 }
             }
-            .navigationTitle("PDF 目录")
-            .toolbar { Button("完成") { dismiss() } }
+        } else {
+            ProgressView("正在读取标注…").frame(maxHeight: .infinity)
         }
     }
 
