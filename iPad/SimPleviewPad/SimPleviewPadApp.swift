@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct SimPleviewPadApp: App {
@@ -14,6 +15,8 @@ struct SimPleviewPadApp: App {
         .onChange(of: archive.restoreRevision) { recentPDFs.restoreArchive() }
         .onChange(of: scenePhase, initial: true) { _, phase in
             guard phase == .active else { return }
+            // 阅读不持有常亮请求，空闲时按 iPadOS 的自动锁定设置处理。
+            UIApplication.shared.isIdleTimerDisabled = false
             Task { await WebDAVUploadQueue.shared.restoreConnection() }
         }
     }

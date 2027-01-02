@@ -5,6 +5,7 @@ import UIKit
 // UIKit 在主线程调用菜单委托；SDK 的 Objective-C 协议尚未标注 MainActor。
 @MainActor final class ReadingPDFView: PDFView, @preconcurrency UIEditMenuInteractionDelegate {
     weak var session: NotebookSession?
+    var hitsInk: ((CGPoint) -> Bool)?
     var isLayingOutPage = false
     private lazy var annotationMenu = UIEditMenuInteraction(delegate: self)
     private var annotationActions: [UIMenuElement] = []

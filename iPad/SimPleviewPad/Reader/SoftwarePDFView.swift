@@ -6,6 +6,7 @@ import PDFKit
 struct SoftwarePDFView: View {
     @ObservedObject var session: NotebookSession
     let renderer: SoftwarePageRenderer
+    let onReadingTap: () -> Void
     @Environment(\.displayScale) private var displayScale
     @State private var zoom: CGFloat = 1
     @GestureState private var magnification: CGFloat = 1
@@ -27,6 +28,8 @@ struct SoftwarePDFView: View {
                 .padding(12)
                 .scaleEffect(magnification, anchor: .topLeading)
             }
+            .contentShape(Rectangle())
+            .simultaneousGesture(TapGesture().onEnded { onReadingTap() })
             // 滚动和工具栏跳页共用会话页码，不另存一份需要双向同步的状态。
             .scrollPosition(id: Binding<Int?>(
                 get: { session.pageIndex },
@@ -55,11 +58,13 @@ struct SoftwarePDFView: View {
 /// 兼容阅读复用纸角手势，正文由后台位图渲染。
 struct SoftwarePDFBook: UIViewControllerRepresentable {
     @ObservedObject var session: NotebookSession
+    let onReadingTap: () -> Void
 
     func makeUIViewController(context: Context) -> PDFReaderController {
-        PDFReaderController(session: session)
+        PDFReaderController(session: session, onReadingTap: onReadingTap)
     }
     func updateUIViewController(_ controller: PDFReaderController, context: Context) {
+        controller.onReadingTap = onReadingTap
         controller.update()
     }
     static func dismantleUIViewController(_ controller: PDFReaderController, coordinator: Void) {

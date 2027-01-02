@@ -17,6 +17,7 @@ struct NotebookReaderView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var session: NotebookSession
     @AppStorage("padPDFReadingBackground") private var readingBackground = PDFReadingBackground.original
+    @State private var showsControls = true
     @State private var showsOutline = false
     @State private var jumping = false
     @State private var pageNumber = ""
@@ -69,20 +70,20 @@ struct NotebookReaderView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // 仅正文延伸到屏幕边缘；悬浮控件保留安全区，不占用 PDF 的布局高度。
-        // 不给正文添加点击手势，避免与 PencilKit、选字及文内链接争夺触摸。
+        // 移除整组覆层，隐藏后原按钮的位置也能用于阅读。正文和翻页控制器保持原有尺寸。
         .overlay(alignment: .top) {
-            navigationOverlay
+            if showsControls { navigationOverlay }
         }
         .overlay(alignment: .leading) {
-            if let message = session.readOnlyMessage {
-                Button("兼容阅读 · 只读") {
-                    session.error = message
-                }
-                .font(.caption).modifier(ReaderFloatingControls()).padding(8)
-            } else { annotationControls.padding(8) }
+            if showsControls {
+                if let message = session.readOnlyMessage {
+                    Button("兼容阅读 · 只读") { session.error = message }
+                        .font(.caption).modifier(ReaderFloatingControls()).padding(8)
+                } else { annotationControls.padding(8) }
+            }
         }
         .overlay(alignment: .bottom) {
-            if case .blocked = session.webDAVStatus {
+            if showsControls, case .blocked = session.webDAVStatus {
                 Text("已保存到本机 · WebDAV 待处理")
                     .font(.caption)
                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -96,7 +97,12 @@ struct NotebookReaderView: View {
         .task { await session.open() }
         .task { await session.observeWebDAV() }
         .onChange(of: session.document != nil) { _, ready in
-            if ready { onOpened?() }
+            if ready {
+                UIApplication.shared.isIdleTimerDisabled = false
+                onOpened?()
+            } else {
+                showsControls = true
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { session.saveReadingPosition() }
@@ -141,13 +147,18 @@ struct NotebookReaderView: View {
     @ViewBuilder private var pdfSurface: some View {
         if let renderer = session.softwareRenderer {
             if session.pageTurning == .curl {
-                SoftwarePDFBook(session: session)
+                SoftwarePDFBook(session: session, onReadingTap: toggleControls)
             } else {
-                SoftwarePDFView(session: session, renderer: renderer)
+                SoftwarePDFView(session: session, renderer: renderer, onReadingTap: toggleControls)
             }
         } else {
-            PadPDFView(session: session)
+            PadPDFView(session: session, onReadingTap: toggleControls)
         }
+    }
+
+    private func toggleControls() {
+        guard session.document != nil, !session.writing, !session.adjustingInk else { return }
+        showsControls.toggle()
     }
 
     // 卷页时给纸角留出手指落点，连续阅读仍用原来的控件位置。

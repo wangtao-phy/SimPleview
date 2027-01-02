@@ -8,6 +8,7 @@ import SwiftUI
 @MainActor
 final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
     let pdfView: ReadingPDFView?
+    var onReadingTap: () -> Void
     private let session: NotebookSession
     private var softwarePages: [Int: UIHostingController<SoftwareBookPage>] = [:]
     private var displayedIndex: Int?
@@ -74,9 +75,20 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
         return tap
     }()
 
-    init(session: NotebookSession, pdfView: ReadingPDFView? = nil) {
+    private lazy var readingTap: UITapGestureRecognizer = {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(didTapReadingSurface(_:)))
+        tap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue),
+                                 NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        tap.cancelsTouchesInView = false
+        tap.delaysTouchesEnded = false
+        tap.delegate = self
+        return tap
+    }()
+
+    init(session: NotebookSession, pdfView: ReadingPDFView? = nil, onReadingTap: @escaping () -> Void) {
         self.session = session
         self.pdfView = pdfView
+        self.onReadingTap = onReadingTap
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -88,6 +100,7 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
         view.addGestureRecognizer(cornerPan)
         if let pdfView { embed(pdfView) }
         view.addGestureRecognizer(doublePageTap)
+        view.addGestureRecognizer(readingTap)
     }
 
     override func viewDidLayoutSubviews() {
@@ -329,6 +342,7 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === readingTap { return canUseReadingTap(at: touch) }
         guard let fit = displayedBook else { return false }
         let position = touch.location(in: view)
         if gestureRecognizer !== cornerPan {
@@ -345,6 +359,31 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
 
     private var hasTextSelection: Bool {
         pdfView?.currentSelection?.string?.isEmpty == false
+    }
+
+    private var canToggleControls: Bool {
+        session.document != nil && !session.writing && !session.adjustingInk && !session.isUsingTool && activeTurn == nil
+    }
+
+    private func canUseReadingTap(at touch: UITouch) -> Bool {
+        // 已选中文字时，第一次点按仍交给 PDFKit 取消选区。书写和调整笔迹时保留工具栏。
+        guard canToggleControls, !hasTextSelection, !(touch.view is UIControl) else { return false }
+        guard let pdfView else { return true }
+        let point = touch.location(in: pdfView)
+        guard let page = pdfView.page(for: point, nearest: false) else { return true }
+        let pagePoint = pdfView.convert(point, to: page)
+        if let annotation = page.annotation(at: pagePoint) {
+            if annotation.type == PDFAnnotationSubtype.link.rawValue || annotation.type == PDFAnnotationSubtype.widget.rawValue {
+                return false
+            }
+            if session.annotationsVisible && annotation.shouldDisplay { return false }
+        }
+        return true
+    }
+
+    @objc private func didTapReadingSurface(_ tap: UITapGestureRecognizer) {
+        guard tap.state == .ended, canToggleControls else { return }
+        onReadingTap()
     }
 
     private func cornerTurn(at position: CGPoint, in fit: BookFit) -> Turn? {
@@ -425,6 +464,12 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === readingTap {
+            guard canToggleControls else { return false }
+            guard let pdfView else { return true }
+            // 用标注编辑原有的曲线命中判定。圈内的空白仍能切换控件，只在识别单击时检查笔迹。
+            return pdfView.hitsInk?(gestureRecognizer.location(in: pdfView)) != true
+        }
         guard gestureRecognizer === cornerPan else { return true }
         let velocity = cornerPan.velocity(in: view)
         let swipingBack = swipeStartPage != nil && isRightSwipe(velocity)
@@ -449,7 +494,18 @@ final class PDFReaderController: UIViewController, UIGestureRecognizerDelegate {
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        // 纸角双击翻页和 PDFKit 的多击手势优先，避免一次双击同时改变工具栏显隐。
+        guard gestureRecognizer === readingTap, let tap = otherGestureRecognizer as? UITapGestureRecognizer,
+              tap.numberOfTapsRequired > 1, let target = tap.view else { return false }
+        return target === view || target.isDescendant(of: view)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === readingTap {
+            return otherGestureRecognizer is UITapGestureRecognizer && otherGestureRecognizer !== doublePageTap
+        }
         if gestureRecognizer === cornerPan {
             // 正文右滑在松手时才判定，期间继续允许 PDFKit 自己处理滚动视图。
             return candidate == nil && activeTurn == nil && swipeStartPage != nil

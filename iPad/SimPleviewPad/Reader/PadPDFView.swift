@@ -4,6 +4,7 @@ import PencilKit
 
 struct PadPDFView: UIViewControllerRepresentable {
     @ObservedObject var session: NotebookSession
+    let onReadingTap: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(session) }
     func makeUIViewController(context: Context) -> PDFReaderController {
         let view = ReadingPDFView()
@@ -17,9 +18,10 @@ struct PadPDFView: UIViewControllerRepresentable {
         view.document = session.document
         session.pdfView = view
         context.coordinator.observe(view)
-        return PDFReaderController(session: session, pdfView: view)
+        return PDFReaderController(session: session, pdfView: view, onReadingTap: onReadingTap)
     }
     func updateUIViewController(_ controller: PDFReaderController, context: Context) {
+        controller.onReadingTap = onReadingTap
         if controller.pdfView?.document !== session.document { controller.pdfView?.document = session.document }
         controller.update()
         context.coordinator.requestUpdate()
@@ -85,6 +87,7 @@ struct PadPDFView: UIViewControllerRepresentable {
             picker.addObserver(self)
         }
         func observe(_ view: ReadingPDFView) {
+            view.hitsInk = { [weak self] point in self?.inkTarget(at: point) != nil }
             session.drawingDidChange = { [weak self] page, drawing in
                 guard let self, let canvas = self.canvases[ObjectIdentifier(page)]?.1 else { return }
                 self.applySessionDrawing(drawing, to: canvas)
